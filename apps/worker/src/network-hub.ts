@@ -768,6 +768,13 @@ export class NetworkHub extends DurableObject<WorkerEnv> {
 
   private readonly wsTickets = new Map<string, { caller: AuthContext; expiresAtMs: number }>();
 
+  async isDeviceActive(deviceId: string): Promise<boolean> {
+    const row = this.sql
+      .exec<{ status: string }>("SELECT status FROM devices WHERE id = ?", deviceId)
+      .toArray()[0];
+    return Boolean(row && row.status !== "revoked");
+  }
+
   async registerAttachment(
     input: {
       id: string;

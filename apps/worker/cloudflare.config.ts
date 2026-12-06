@@ -6,11 +6,12 @@ export default defineConfig({
 		compatibilityDate: "2026-11-17",
 		compatibilityFlags: [
 			"nodejs_compat",
+			"global_fetch_strictly_public",
 		],
 		entrypoint: "src/index.ts",
 		assets: {
 			notFoundHandling: "single-page-application",
-			runWorkerFirst: ["/v1/*", "/health", "/llms.txt", "/.well-known/*"],
+			runWorkerFirst: ["/v1/*", "/health", "/llms.txt", "/.well-known/*", "/mcp", "/authorize", "/oauth/*"],
 		},
 		observability: {
 			enabled: true,
@@ -38,6 +39,7 @@ export default defineConfig({
 			CF_VERSION_METADATA: bindings.versionMetadata(),
 			ATTACHMENTS: bindings.r2({ name: "agent-network-attachments" }),
 			ANALYTICS: bindings.analyticsEngineDataset({ name: "agent_network_events" }),
+			OAUTH_KV: bindings.kv({ id: "77b878c469b6481abda1907f94e114c1" }),
 		},
 		exports: {
 			NetworkHub: exports.durableObject({

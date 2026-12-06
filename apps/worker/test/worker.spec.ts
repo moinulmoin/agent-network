@@ -2174,4 +2174,220 @@ describe("Cloudflare platform bindings", () => {
     expect(attachAttempt.status).toBe(403);
     expect(attachAttempt.data.error).toBe("FORBIDDEN");
   });
+
+describe("OAuth 2.1 Remote MCP", () => {
+  const OAUTH_ORIGIN = "https://example.com";
+
+  function base64url(bytes: Uint8Array): string {
+    return btoa(String.fromCharCode(...bytes))
+      .replace(/\+/g, "-")
+      .replace(/\//g, "_")
+      .replace(/=+$/, "");
+  }
+
+  async function pkcePair(): Promise<{ verifier: string; challenge: string }> {
+    const verifier = base64url(crypto.getRandomValues(new Uint8Array(32)));
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+    return { verifier, challenge: base64url(new Uint8Array(digest)) };
+  }
+
+  async function oauthMcpCall(
+    token: string,
+    method: string,
+    params: Record<string, unknown>
+  ): Promise<{ status: number; body: any; headers: Headers }> {
+    const res = await exports.default.fetch(`${OAUTH_ORIGIN}/mcp`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    });
+    return { status: res.status, body: await res.json().catch(() => null), headers: res.headers };
+  }
+
+  it("serves protected-resource and authorization-server discovery metadata", async () => {
+    const prRes = await exports.default.fetch(`${OAUTH_ORIGIN}/.well-known/oauth-protected-resource`);
+    expect(prRes.status).toBe(200);
+    const pr = (await prRes.json()) as any;
+    expect(pr.resource).toBe(`${OAUTH_ORIGIN}/mcp`);
+    expect(pr.authorization_servers).toEqual([OAUTH_ORIGIN]);
+    expect(pr.scopes_supported).toEqual(["mcp:read", "mcp:write"]);
+
+    const asRes = await exports.default.fetch(`${OAUTH_ORIGIN}/.well-known/oauth-authorization-server`);
+    expect(asRes.status).toBe(200);
+    const asMeta = (await asRes.json()) as any;
+    expect(asMeta.issuer).toBe(OAUTH_ORIGIN);
+    expect(asMeta.authorization_endpoint).toBe(`${OAUTH_ORIGIN}/authorize`);
+    expect(asMeta.token_endpoint).toBe(`${OAUTH_ORIGIN}/oauth/token`);
+    expect(asMeta.registration_endpoint).toBe(`${OAUTH_ORIGIN}/oauth/register`);
+  });
+
+  it("returns 401 with WWW-Authenticate resource_metadata for unauthenticated /mcp", async () => {
+    const res = await exports.default.fetch(`${OAUTH_ORIGIN}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+    });
+    expect(res.status).toBe(401);
+    const www = res.headers.get("WWW-Authenticate") ?? "";
+    expect(www).toContain(`resource_metadata="${OAUTH_ORIGIN}/.well-known/oauth-protected-resource"`);
+    const data = (await res.json()) as any;
+    expect(data.error).toBe("UNAUTHORIZED");
+  });
+
+  async function runFullOAuthFlow(scope: string): Promise<{
+    accessToken: string;
+    netId: string;
+    adminToken: string;
+  }> {
+    // Set up network + pairing code
+    const netId = `oauth-${crypto.randomUUID().slice(0, 8)}`;
+    const created = await jsonPost("/v1/networks", { networkId: netId, displayName: "OAuth Net" });
+    expect(created.status).toBe(201);
+    const adminToken = created.data.adminToken as string;
+    const pc = await jsonPost(`/v1/networks/${netId}/pairing/codes`, { deviceNameHint: "cloud" }, adminToken);
+    expect(pc.status).toBe(201);
+
+    // 1. Dynamic client registration
+    const regRes = await exports.default.fetch(`${OAUTH_ORIGIN}/oauth/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        client_name: "test-cloud-client",
+        redirect_uris: ["https://client.example.com/cb"],
+        grant_types: ["authorization_code"],
+        response_types: ["code"],
+        token_endpoint_auth_method: "none",
+      }),
+    });
+    expect(regRes.status).toBe(201);
+    const client = (await regRes.json()) as any;
+    expect(client.client_id).toBeTruthy();
+
+    // 2. PKCE
+    const { verifier, challenge } = await pkcePair();
+    const state = base64url(crypto.getRandomValues(new Uint8Array(12)));
+
+    // 3. GET /authorize -> consent page
+    const authzParams = new URLSearchParams({
+      response_type: "code",
+      client_id: client.client_id,
+      redirect_uri: "https://client.example.com/cb",
+      state,
+      code_challenge: challenge,
+      code_challenge_method: "S256",
+      resource: `${OAUTH_ORIGIN}/mcp`,
+      scope,
+    });
+    const getRes = await exports.default.fetch(`${OAUTH_ORIGIN}/authorize?${authzParams}`);
+    expect(getRes.status).toBe(200);
+    const htmlBody = await getRes.text();
+    expect(htmlBody).toContain("Approve");
+    const handleMatch = /name="handle" value="([^"]+)"/.exec(htmlBody);
+    expect(handleMatch).not.toBeNull();
+    const handle = handleMatch![1]!;
+    const cookies = getRes.headers.getSetCookie();
+    const cookieHeader = cookies.map((ck) => ck.split(";")[0]).join("; ");
+    expect(cookieHeader).toContain("__Host-");
+
+    // 4. POST /authorize approve
+    const form = new URLSearchParams();
+    form.set("handle", handle);
+    form.set("decision", "approve");
+    form.set("networkId", netId);
+    form.set("credential", pc.data.code as string);
+    form.set("sessionName", "claude-mobile");
+    for (const sc of scope.split(" ")) form.append("scope", sc);
+    const postRes = await exports.default.fetch(`${OAUTH_ORIGIN}/authorize`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Cookie: cookieHeader,
+      },
+      body: form.toString(),
+      redirect: "manual",
+    });
+    expect(postRes.status).toBe(302);
+    const location = postRes.headers.get("Location") ?? "";
+    expect(location).toContain("https://client.example.com/cb");
+    const redirectUrl = new URL(location);
+    expect(redirectUrl.searchParams.get("state")).toBe(state);
+    const code = redirectUrl.searchParams.get("code");
+    expect(code).toBeTruthy();
+
+    // 5. Token exchange
+    const tokenForm = new URLSearchParams({
+      grant_type: "authorization_code",
+      code: code!,
+      redirect_uri: "https://client.example.com/cb",
+      client_id: client.client_id,
+      code_verifier: verifier,
+    });
+    const tokenRes = await exports.default.fetch(`${OAUTH_ORIGIN}/oauth/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: tokenForm.toString(),
+    });
+    expect(tokenRes.status).toBe(200);
+    const tokenData = (await tokenRes.json()) as any;
+    expect(tokenData.access_token).toBeTruthy();
+    return { accessToken: tokenData.access_token as string, netId, adminToken };
+  }
+
+  it("completes the full OAuth 2.1 + PKCE + DCR round-trip and revokes access on device revocation", async () => {
+    const { accessToken, netId, adminToken } = await runFullOAuthFlow("mcp:read mcp:write");
+
+    // tools/list — full mode
+    const list = await oauthMcpCall(accessToken, "tools/list", {});
+    expect(list.status).toBe(200);
+    const toolNames = (list.body?.result?.tools ?? []).map((t: any) => t.name);
+    expect(toolNames).toHaveLength(10);
+    expect(toolNames).toContain("send_message");
+    expect(toolNames).toContain("ask_agent");
+
+    // list_agents — the bound oauth session is visible
+    const agents = await oauthMcpCall(accessToken, "tools/call", {
+      name: "list_agents",
+      arguments: {},
+    });
+    expect(agents.status).toBe(200);
+    const agentsText = JSON.stringify(agents.body);
+    expect(agentsText).toContain("oauth:claude-mobile:");
+
+    // Find the cloud-oauth device and revoke it
+    const devices = await jsonGet(`/v1/networks/${netId}/devices`, adminToken);
+    expect(devices.status).toBe(200);
+    const oauthDevice = (devices.data.devices as any[]).find((d) => d.platform === "cloud-oauth");
+    expect(oauthDevice).toBeTruthy();
+    const revoked = await jsonPost(
+      `/v1/networks/${netId}/devices/${oauthDevice.id}/revoke`,
+      {},
+      adminToken
+    );
+    expect(revoked.status).toBe(200);
+
+    // The very next /mcp call with the same access token must fail
+    const after = await oauthMcpCall(accessToken, "tools/list", {});
+    expect(after.status).toBe(401);
+  });
+
+  it("read-only scope exposes only the 5 read tools", async () => {
+    const { accessToken } = await runFullOAuthFlow("mcp:read");
+    const list = await oauthMcpCall(accessToken, "tools/list", {});
+    expect(list.status).toBe(200);
+    const toolNames = (list.body?.result?.tools ?? []).map((t: any) => t.name);
+    expect(toolNames).toEqual([
+      "list_agents",
+      "get_agent",
+      "check_inbox",
+      "message_status",
+      "wait_for_messages",
+    ]);
+    expect(toolNames).not.toContain("send_message");
+    expect(toolNames).not.toContain("ask_agent");
+  });
+});
 });

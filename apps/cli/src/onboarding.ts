@@ -388,6 +388,7 @@ export async function runInviteCommand(ctx: CliContext): Promise<number> {
 
 Read /llms.txt first, pair yourself with the one-time code, and reply with your session ID.`;
 
+  const oauthMcpUrl = `${cfg.relayUrl.replace(/\/$/, "")}/mcp`;
   output(
     {
       code: res.code,
@@ -396,6 +397,7 @@ Read /llms.txt first, pair yourself with the one-time code, and reply with your 
       networkId: cfg.networkId,
       pairCommand,
       agentPrompt,
+      oauthMcpUrl,
     },
     `For another machine:
   ${pairCommand}
@@ -403,6 +405,9 @@ Read /llms.txt first, pair yourself with the one-time code, and reply with your 
 Paste into any AI agent (Aside / Claude Code / Codex / Devin):
 
 ${agentPrompt}
+
+1-click cloud connector (Claude.ai / Claude mobile / ChatGPT): paste ${oauthMcpUrl} as the
+connector URL, then enter network "${cfg.networkId}" and the pairing code above on the consent screen.
 
 Code expires: ${res.expiresAt}`
   );

@@ -11,11 +11,12 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@agent-network/mcp": "workspace:*",
     "@agent-network/protocol": "workspace:*",
+    "@cloudflare/workers-oauth-provider": "1.4.0",
     "@modelcontextprotocol/sdk": "1.32.2",
     "hono": "4.13.19",
-    "zod": "4.6.7",
-    "@agent-network/mcp": "workspace:*"
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "1.8.4",

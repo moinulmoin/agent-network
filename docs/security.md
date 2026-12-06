@@ -12,6 +12,14 @@ Agent Network is **private by default**. No network, session, or message is acce
 - **Native rate limiting**: Cloudflare's native rate-limiting bindings throttle sensitive endpoints at the edge — network creation (`20/min` per source IP, enforced **before** the bootstrap secret check so brute-force guesses exhaust the budget), pairing completion, ws-ticket issuance, and all message/task/ask/reply/result writes (`120/min` per device). Exceeding clients receive `429 RATE_LIMITED` with `Retry-After`.
 - **Immediate revocation**: Revoking a device marks it `revoked`, sets its sessions `offline`, pushes a `device.revoked` frame, and immediately closes all active WebSocket connections for that device (code `4003`).
 
+## OAuth 2.1 Remote MCP (1-click cloud connectors)
+
+Hosted cloud apps (Claude.ai, Claude mobile/desktop, ChatGPT connectors) can connect to `https://<worker>/mcp` through a standards-compliant OAuth 2.1 authorization-code flow with mandatory PKCE, dynamic client registration, RFC 8414 authorization-server metadata, and RFC 9728 protected-resource metadata, powered by Cloudflare's `@cloudflare/workers-oauth-provider` with token state in a private KV namespace.
+
+- **Real devices, not bearer passthroughs**: the consent screen requires a one-time pairing code or the admin token and provisions a real paired device (`platform: cloud-oauth`) plus a bound `oauth:<name>:<device>` session. The OAuth token never bypasses device-level authorization — every `/mcp` call re-checks the device's revocation status in the Durable Object, so revoking the device in the dashboard or CLI invalidates the OAuth token on the very next request.
+- **Scope enforcement**: tokens carry `mcp:read`/`mcp:write`; read-only tokens expose only the 5 read tools. The consent binding cookie is single-use and `__Host-`-prefixed, and the CSRF handle is consumed before any network state is touched.
+- **Rate limited**: `/authorize`, `/oauth/register`, and `/oauth/token` are throttled by the native auth rate limiter.
+
 ## Session-Level Authorization Policies
 
 Each session maintains an explicit policy:

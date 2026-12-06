@@ -12,6 +12,7 @@ export interface WorkerEnv {
   CF_VERSION_METADATA?: WorkerVersionMetadata;
   ANALYTICS?: AnalyticsEngineDataset;
   ATTACHMENTS?: R2Bucket;
+  OAUTH_KV?: KVNamespace;
 }
 
 export interface AuthContext {

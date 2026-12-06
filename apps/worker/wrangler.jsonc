@@ -3,7 +3,7 @@
   "name": "agent-network",
   "main": "src/index.ts",
   "compatibility_date": "2026-11-17",
-  "compatibility_flags": ["nodejs_compat"],
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
   "observability": {
     "enabled": true,
     "traces": {
@@ -22,6 +22,12 @@
     {
       "tag": "v1",
       "new_sqlite_classes": ["NetworkHub"]
+    }
+  ],
+  "kv_namespaces": [
+    {
+      "binding": "OAUTH_KV",
+      "id": "77b878c469b6481abda1907f94e114c1"
     }
   ],
   "ratelimits": [

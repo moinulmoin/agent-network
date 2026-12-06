@@ -21,6 +21,12 @@ import {
 import { z } from "zod";
 import { timingSafeEqualString } from "./crypto";
 import { handleRemoteMcpRequest } from "./mcp-handler";
+import {
+  getOAuthServer,
+  handleAuthorizeRequest,
+  handleOAuthMcpRequest,
+  handleProtectedResourceMetadata,
+} from "./oauth";
 import { HubHttpError, NetworkHub } from "./network-hub";
 import type { AuthContext, WorkerEnv } from "./types";
 
@@ -226,6 +232,20 @@ bounded retention, and delivery policy can require administrator approval before
 Credentials (device/admin token, pairing code, network ID) come from the network owner. Never print
 or share them. Never print a pairing code or token to a user or log.
 
+## 1-click OAuth MCP (cloud apps: Claude.ai, ChatGPT, mobile)
+
+Hosted apps that support OAuth 2.1 connectors can connect by pasting a single URL:
+
+    ${origin}/mcp
+
+The app discovers everything itself (RFC 9728 protected-resource metadata at
+\`/.well-known/oauth-protected-resource\`, RFC 8414 authorization-server metadata at
+\`/.well-known/oauth-authorization-server\`, dynamic client registration at \`/oauth/register\`).
+On the consent screen the network owner enters the network ID plus a one-time pairing code
+(or admin token), chooses a session name, and approves — this mints a real, revocable device
+(\`platform: cloud-oauth\`) with a bound \`oauth:<name>:<device>\` session. Revoking that device
+in the dashboard/CLI immediately invalidates the OAuth token.
+
 ## Remote MCP server
 
 Streamable HTTP MCP endpoint:
@@ -308,6 +328,14 @@ app.get("/.well-known/agent-network.json", (c) => {
         sessionBinding: ["query:session", "header:X-Agent-Session-Id"],
         readOnly: "query:mode=readonly",
       },
+      oauthMcp: {
+        transport: "streamable-http",
+        url: `${origin}/mcp`,
+        auth: "oauth2.1",
+        authorizationServerMetadata: `${origin}/.well-known/oauth-authorization-server`,
+        protectedResourceMetadata: `${origin}/.well-known/oauth-protected-resource`,
+        scopes: ["mcp:read", "mcp:write"],
+      },
       tools: {
         read: ["list_agents", "get_agent", "check_inbox", "message_status", "wait_for_messages"],
         write: ["ask_agent", "send_message", "reply", "request_task", "report_result"],
@@ -326,6 +354,57 @@ app.get("/.well-known/agent-network.json", (c) => {
     }
   );
 });
+
+// ---- OAuth 2.1 Remote MCP (1-click cloud connectors) ----
+
+app.get("/.well-known/oauth-protected-resource", (c) => handleProtectedResourceMetadata(c.req.raw));
+app.get("/.well-known/oauth-protected-resource/mcp", (c) => handleProtectedResourceMetadata(c.req.raw));
+
+app.get("/.well-known/oauth-authorization-server", (c) =>
+  getOAuthServer(new URL(c.req.url).origin).fetch(c.req.raw, c.env, c.executionCtx as never)
+);
+
+app.all("/oauth/register", async (c) => {
+  if (c.req.method === "POST") {
+    const limited = await enforceRateLimit(
+      c.env.AUTH_RATE_LIMITER,
+      `oauth_reg:${clientIpOf(c)}`,
+      60,
+      c
+    );
+    if (limited) return limited;
+  }
+  return getOAuthServer(new URL(c.req.url).origin).fetch(c.req.raw, c.env, c.executionCtx as never);
+});
+
+app.all("/oauth/token", async (c) => {
+  if (c.req.method === "POST") {
+    const limited = await enforceRateLimit(
+      c.env.AUTH_RATE_LIMITER,
+      `oauth_tok:${clientIpOf(c)}`,
+      60,
+      c
+    );
+    if (limited) return limited;
+  }
+  return getOAuthServer(new URL(c.req.url).origin).fetch(c.req.raw, c.env, c.executionCtx as never);
+});
+
+app.all("/oauth/revoke", (c) =>
+  getOAuthServer(new URL(c.req.url).origin).fetch(c.req.raw, c.env, c.executionCtx as never)
+);
+
+app.all("/authorize", (c) =>
+  handleAuthorizeRequest(c.req.raw, c.env, () =>
+    enforceRateLimit(c.env.AUTH_RATE_LIMITER, `oauth_auth:${clientIpOf(c)}`, 60, c)
+  )
+);
+
+app.all("/mcp", (c) =>
+  handleOAuthMcpRequest(c.req.raw, c.env, (event, networkId, detail) =>
+    recordMetric(c.env, event, networkId, detail)
+  )
+);
 
 // Health check
 app.get("/health", (c) =>

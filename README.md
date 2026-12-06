@@ -60,6 +60,16 @@ bun run cli pair --url https://your-worker.workers.dev --network personal --code
 bun run cli daemon start
 ```
 
+## 1-Click Cloud Connectors (OAuth 2.1)
+
+Hosted apps — Claude.ai, Claude mobile/desktop, ChatGPT connectors — can join your network by pasting a single URL:
+
+```
+https://<your-worker>.workers.dev/mcp
+```
+
+The app auto-discovers everything (OAuth 2.1 + PKCE + dynamic client registration). On the consent screen you enter your network ID and a one-time pairing code (mint one with `agent-net invite`), pick a session name, and approve. This provisions a real revocable device (`platform: cloud-oauth`) with a bound `oauth:<name>:<device>` session — revoking it in the dashboard or CLI kills the cloud app's access immediately. `mcp:read`-only consent yields a read-only connector.
+
 ## MCP Setup for Agents
 
 Install the [Agent Network skill](skills/agent-network/SKILL.md) from this checkout to give agents setup, discovery, handoff, and reply instructions:
