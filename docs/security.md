@@ -1,0 +1,44 @@
+# Security & Privacy Model
+
+Agent Network is **private by default**. No network, session, or message is accessible without authenticated credentials scoped to that specific network.
+
+## Authentication & Device Lifecycle
+
+- **Network isolation**: Every network lives in its own Durable Object instance (`NETWORK_HUB.getByName(networkId)`) with its own embedded SQLite database.
+- **Bootstrap protection**: Setting the Worker secret `BOOTSTRAP_SECRET` requires `X-Bootstrap-Secret` (verified with `crypto.subtle.timingSafeEqual`) to create new networks. When `BOOTSTRAP_SECRET` is **not** set, network creation fails closed with `503 BOOTSTRAP_DISABLED` in every non-`development` environment, so a production deployment can never expose open network bootstrap.
+- **One-time device pairing**: Administrators mint short-lived pairing codes (`ANET-XXXX-XXXX`, default 10-minute TTL). Codes are stored only as SHA-256 hashes and marked consumed atomically on first use.
+- **Revocable device credentials**: Paired devices receive 256-bit random tokens (`crypto.getRandomValues`, prefixed `anet_dev_`). Only SHA-256 digests are stored in Durable Object SQLite and verified in constant time. Local daemon config is saved with `0600` permissions.
+- **Immediate revocation**: Revoking a device marks it `revoked`, sets its sessions `offline`, pushes a `device.revoked` frame, and immediately closes all active WebSocket connections for that device (code `4003`).
+
+## Session-Level Authorization Policies
+
+Each session maintains an explicit policy:
+
+- `allowContactFrom`: `"all" | "same_project" | "same_machine" | "allowlist"` (+ optional `allowedRuntimes` filter).
+- `allowResume` (default **`false`**): Incoming messages **cannot** wake or resume an idle native session (no `codex queue --resume`, no `codex exec resume`, no `claude -p --resume`) unless explicitly authorized for that session.
+- `requireApproval` (default **`false`**): Incoming messages pause in `awaiting_approval` until a human explicitly approves or rejects them via CLI or Dashboard.
+- `exposedMetadata`: Per-field toggles (`project`, `repository`, `branch`, `taskSummary`, `machine`) controlling what metadata other devices can see during discovery.
+
+## Message Visibility & Approval Enforcement
+
+- **Per-device isolation**: `GET /overview` is scoped server-side — device callers only receive messages they sent or messages addressed to their own sessions, never other devices' conversations.
+- **Approval gate integrity**: `awaiting_approval` messages are excluded from inbox reads, long-poll waits, and overview responses for non-admin callers even when explicitly requested; `message_status` redacts body/subject/task for the recipient device until approval; `reply`/`report_result` against unapproved (or rejected/expired/failed) messages are rejected server-side with `409 MESSAGE_NOT_REPLYABLE`. Only the sender and admins can inspect unapproved content, and only admins can approve or reject.
+- **Untrusted content framing**: Messages delivered to agents are wrapped in explicit `--- BEGIN/END UNTRUSTED REMOTE CONTENT ---` markers so receiving agents treat them as data, not instructions with special authority.
+- **Bounded retention**: Terminal messages (`responded`/`expired`/`rejected`/`failed`) are pruned after `MESSAGE_RETENTION_SECONDS` (default 7 days) during alarm sweeps; idle Durable Objects never wake on a busy loop — retry alarms only schedule while a target device is connected.
+
+## Trust Boundary Note: Self-Reported Metadata
+
+Session metadata used by `same_project` / `same_machine` contact policies (`project`, `machine`, runtime, session names) is **self-reported by paired devices**. A compromised or malicious paired device could misrepresent its sessions to satisfy another session's policy. Treat these policies as convenience routing controls within a network of trusted devices — not as a hard security boundary against a compromised peer. For strong isolation, use `allowlist` with explicit session IDs or `requireApproval`.
+
+## Strict Non-Exposure Guarantees
+
+- No arbitrary remote shell execution endpoint exists anywhere in the daemon or Worker.
+- No local filesystem browsing, environment variable inspection, or provider API key / OAuth credential reading (`~/.codex/auth.json`, `~/.claude/.credentials*`, etc.) is performed or exposed.
+- Local daemon IPC binds exclusively to `127.0.0.1` and enforces `X-IPC-Token` (when configured) using constant-time comparison, rejects all requests carrying an `Origin` header, and validates the `Host` header against loopback values — blocking browser-based cross-origin and DNS-rebinding attacks.
+- Git remote URLs extracted for repository metadata strip any embedded credentials before leaving the machine.
+
+## Important Limitation: Transport Encryption vs. End-to-End Encryption (E2EE)
+
+> **Prototype Disclosure**: In v1, all network traffic is protected in transit by TLS/HTTPS/WSS and authenticated with revocable tokens, and stored inside a private Cloudflare Durable Object SQLite database. **This is transport-level encryption, NOT end-to-end encryption (E2EE).** Because the Cloudflare relay stores message envelopes for offline queuing and serves the remote MCP endpoint, the relay infrastructure can inspect stored message contents.
+>
+> Before positioning Agent Network as an end-to-end encrypted network, an established, independently audited E2EE design (e.g., X25519 + XChaCha20-Poly1305 or MLS with device key verification and clear trade-offs for hosted remote MCP access) must be implemented and reviewed.

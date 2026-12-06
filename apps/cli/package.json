@@ -1,0 +1,16 @@
+{
+  "name": "@agent-network/cli",
+  "version": "0.1.0",
+  "type": "module",
+  "private": true,
+  "bin": {
+    "agent-net": "./src/index.ts"
+  },
+  "dependencies": {
+    "@agent-network/adapter-claude": "workspace:*",
+    "@agent-network/adapter-codex": "workspace:*",
+    "@agent-network/protocol": "workspace:*",
+    "@agent-network/sdk": "workspace:*",
+    "zod": "4.6.7"
+  }
+}

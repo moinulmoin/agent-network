@@ -1,0 +1,33 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "agent-network",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-17",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "NETWORK_HUB",
+        "class_name": "NetworkHub"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["NetworkHub"]
+    }
+  ],
+  "vars": {
+    "ENVIRONMENT": "development",
+    "DEFAULT_MESSAGE_TTL_SECONDS": "86400",
+    "PAIRING_CODE_TTL_SECONDS": "600",
+    "MESSAGE_RETENTION_SECONDS": "604800"
+  }
+}

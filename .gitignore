@@ -1,0 +1,15 @@
+node_modules/
+dist/
+.wrangler/
+.cloudflare/
+.dev.vars
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+.DS_Store
+coverage/
+.env
+.env.local

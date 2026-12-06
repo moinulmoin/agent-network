@@ -1,0 +1,26 @@
+{
+  "name": "@agent-network/worker",
+  "version": "0.1.0",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "dev": "cf dev",
+    "build": "cf build",
+    "deploy": "cf deploy",
+    "types": "wrangler types",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@agent-network/protocol": "workspace:*",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "hono": "4.13.19",
+    "zod": "4.6.7",
+    "@agent-network/mcp": "workspace:*"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "1.8.4",
+    "cf": "^1.0.0-rc.5",
+    "vitest": "5.1.0",
+    "wrangler": "4.164.0"
+  }
+}

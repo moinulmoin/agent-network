@@ -1,0 +1,14 @@
+{
+  "name": "@agent-network/sdk",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@agent-network/protocol": "workspace:*",
+    "zod": "4.6.7"
+  }
+}

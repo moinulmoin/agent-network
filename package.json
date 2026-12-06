@@ -1,0 +1,37 @@
+{
+  "name": "agent-network",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev:worker": "bun run --cwd apps/worker dev",
+    "dev:daemon": "bun run --cwd apps/daemon dev",
+    "dev:dashboard": "bun run --cwd apps/dashboard dev",
+    "cli": "bun apps/cli/src/index.ts",
+    "build": "bun run --cwd apps/dashboard build",
+    "deploy": "bun run build && bun run --cwd apps/worker deploy",
+    "typecheck": "bun run typecheck:packages && bun run typecheck:apps",
+    "typecheck:packages": "bunx tsc --noEmit -p packages/protocol/tsconfig.json && bunx tsc --noEmit -p packages/sdk/tsconfig.json && bunx tsc --noEmit -p packages/mcp/tsconfig.json && bunx tsc --noEmit -p packages/adapter-codex/tsconfig.json && bunx tsc --noEmit -p packages/adapter-claude/tsconfig.json",
+    "typecheck:apps": "bunx tsc --noEmit -p apps/worker/tsconfig.json && bunx tsc --noEmit -p apps/daemon/tsconfig.json && bunx tsc --noEmit -p apps/cli/tsconfig.json && bunx tsc --noEmit -p apps/dashboard/tsconfig.json",
+    "test:worker": "bun run --cwd apps/worker test",
+    "test:unit": "bun test packages/ apps/daemon/ apps/cli/",
+    "test:integration": "bun test tests/integration/",
+    "test:codex-push": "ANET_REAL_CODEX=1 bun test tests/integration/codex-push.test.ts",
+    "test:reliability": "bun test tests/reliability/",
+    "bench": "bun tests/benchmark/latency.bench.ts",
+    "test": "bun run test:worker && bun run test:unit && bun run test:integration && bun run test:reliability"
+  },
+  "devDependencies": {
+    "@agent-network/mcp": "workspace:*",
+    "@agent-network/protocol": "workspace:*",
+    "@agent-network/sdk": "workspace:*",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "@types/bun": "1.4.4",
+    "typescript": "7.0.2",
+    "ws": "8.21.0"
+  }
+}
