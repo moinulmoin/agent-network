@@ -1,4 +1,4 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { cors } from "hono/cors";
 import {
   ApprovalDecisionInputSchema,
@@ -42,13 +42,85 @@ function logEvent(
   message: string,
   data: Record<string, unknown>
 ): void {
-  console.log(
-    JSON.stringify({
-      level,
-      message,
-      timestamp: new Date().toISOString(),
-      ...data,
-    })
+  const line = JSON.stringify({
+    level,
+    message,
+    timestamp: new Date().toISOString(),
+    ...data,
+  });
+  if (level === "error") {
+    console.error(line);
+  } else if (level === "warn") {
+    console.warn(line);
+  } else {
+    console.log(line);
+  }
+}
+
+function recordMetric(
+  env: {
+    ANALYTICS?: {
+      writeDataPoint: (point: {
+        blobs: string[];
+        doubles: number[];
+        indexes: string[];
+      }) => void;
+    };
+  },
+  event: string,
+  networkId: string,
+  detail: string,
+  durationMs = 0,
+  count = 1
+): void {
+  try {
+    env.ANALYTICS?.writeDataPoint({
+      blobs: [event, networkId, detail],
+      doubles: [durationMs, count],
+      indexes: [networkId],
+    });
+  } catch {
+    // metrics must never break requests
+  }
+}
+
+function clientIpOf(c: { req: { header: (name: string) => string | undefined } }): string {
+  return (
+    c.req.header("CF-Connecting-IP") ??
+    c.req.header("X-Forwarded-For")?.split(",")[0]?.trim() ??
+    "local"
+  );
+}
+
+async function enforceRateLimit(
+  limiter: RateLimit | undefined,
+  key: string,
+  retryAfterSeconds: number,
+  c: Context<AppBindings>,
+  networkId = "-"
+): Promise<Response | null> {
+  if (!limiter) return null;
+  // Skip only in development for loopback traffic with no client IP. In any other
+  // environment the limiter is ALWAYS enforced — a spoofed/missing IP never bypasses.
+  if (
+    c.env.ENVIRONMENT === "development" &&
+    !c.req.header("CF-Connecting-IP") &&
+    (key.endsWith(":local") || key.startsWith("create:local"))
+  ) {
+    return null;
+  }
+  const { success } = await limiter.limit({ key });
+  if (success) return null;
+  recordMetric(c.env, "rate_limited", networkId, key.split(":")[0] ?? "unknown");
+  c.header("Retry-After", String(retryAfterSeconds));
+  return c.json(
+    {
+      error: "RATE_LIMITED",
+      message: "Too many requests; retry later",
+      retryAfterSeconds,
+      requestId: c.get("requestId"),
+    },
+    429
   );
 }
 
@@ -80,6 +152,7 @@ app.use("*", async (c, next) => {
     path: new URL(c.req.url).pathname,
     status: c.res.status,
     durationMs: Date.now() - startedAt,
+    ...(c.env.CF_VERSION_METADATA?.id ? { versionId: c.env.CF_VERSION_METADATA.id } : {}),
   });
 });
 
@@ -88,7 +161,7 @@ app.onError((err, c) => {
   if (err instanceof HubHttpError) {
     return c.json(
       { error: err.code, message: err.userMessage, requestId },
-      err.status as 400 | 401 | 403 | 404 | 409 | 410 | 503
+      err.status as 400 | 401 | 403 | 404 | 409 | 410 | 413 | 429 | 503
     );
   }
   if (err instanceof z.ZodError) {
@@ -108,7 +181,7 @@ app.onError((err, c) => {
   if (statusMatch) {
     return c.json(
       { error: statusMatch[2], message: statusMatch[3], requestId },
-      Number(statusMatch[1]) as 400 | 401 | 403 | 404 | 409 | 410 | 503
+      Number(statusMatch[1]) as 400 | 401 | 403 | 404 | 409 | 410 | 413 | 429 | 503
     );
   }
   logEvent("error", "unhandled_error", { requestId, error: msg });
@@ -187,6 +260,7 @@ Golden path: \`list_agents\` -> \`ask_agent\` (one-call send + wait for reply) o
 
 - \`GET /v1/networks/<networkId>/agents/<sessionId>/wait?timeoutMs=20000\` — long-poll inbox.
 - \`POST /v1/networks/<networkId>/ask\` — send a message and wait for the reply.
+- \`POST /v1/networks/<networkId>/attachments\` — upload a binary attachment (max 10 MiB, raw body + \`X-Attachment-Filename\`); attach the returned reference to messages. \`GET /v1/networks/<networkId>/attachments/<id>\` downloads it.
 - Both require \`Authorization: Bearer <token>\`.
 
 ## Local machine setup (daemon, CLI, live push)
@@ -223,6 +297,8 @@ app.get("/.well-known/agent-network.json", (c) => {
     {
       name: "agent-network",
       protocolVersion: PROTOCOL_VERSION,
+      versionId: c.env.CF_VERSION_METADATA?.id ?? null,
+      versionTag: c.env.CF_VERSION_METADATA?.tag ?? null,
       relayUrl: origin,
       docs: `${origin}/llms.txt`,
       mcp: {
@@ -240,6 +316,7 @@ app.get("/.well-known/agent-network.json", (c) => {
         wait: "/v1/networks/{networkId}/agents/{sessionId}/wait",
         ask: "/v1/networks/{networkId}/ask",
         pairingComplete: "/v1/networks/{networkId}/pairing/complete",
+        attachments: "/v1/networks/{networkId}/attachments",
       },
     },
     200,
@@ -257,11 +334,21 @@ app.get("/health", (c) =>
     service: "agent-network-worker",
     protocolVersion: PROTOCOL_VERSION,
     environment: c.env.ENVIRONMENT,
+    versionId: c.env.CF_VERSION_METADATA?.id ?? null,
+    versionTag: c.env.CF_VERSION_METADATA?.tag ?? null,
   })
 );
 
 // Initialize a private network (one Durable Object per networkId)
 app.post("/v1/networks", async (c) => {
+  const rateLimited = await enforceRateLimit(
+    c.env.AUTH_RATE_LIMITER,
+    `create:${clientIpOf(c)}`,
+    60,
+    c
+  );
+  if (rateLimited) return rateLimited;
+
   if (c.env.BOOTSTRAP_SECRET) {
     const provided = c.req.header("X-Bootstrap-Secret") ?? "";
     const valid = await timingSafeEqualString(provided, c.env.BOOTSTRAP_SECRET);
@@ -279,15 +366,26 @@ app.post("/v1/networks", async (c) => {
   const input = await parseJsonBody(c.req.raw, CreateNetworkInputSchema);
   const hub = c.env.NETWORK_HUB.getByName(input.networkId);
   const created = await hub.initializeNetwork(input);
+  recordMetric(c.env, "network.created", input.networkId, "created");
   return c.json(created, 201);
 });
 
 // Complete device pairing with one-time pairing code (no prior device token needed)
 app.post("/v1/networks/:networkId/pairing/complete", async (c) => {
   const networkId = c.req.param("networkId");
+  const limited = await enforceRateLimit(
+    c.env.AUTH_RATE_LIMITER,
+    `pair:${networkId}:${clientIpOf(c)}`,
+    60,
+    c,
+    networkId
+  );
+  if (limited) return limited;
+
   const input = await parseJsonBody(c.req.raw, CompletePairingInputSchema);
   const hub = c.env.NETWORK_HUB.getByName(networkId);
   const result = await hub.completePairing(input);
+  recordMetric(c.env, "device.paired", networkId, input.platform ?? "unknown");
   return c.json(result, 201);
 });
 
@@ -317,9 +415,168 @@ app.use("/v1/networks/:networkId/*", async (c, next) => {
   await next();
 });
 
+const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+
+async function readBodyWithLimit(request: Request, maxBytes: number): Promise<Uint8Array> {
+  const body = request.body;
+  if (!body) return new Uint8Array(0);
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel();
+        throw new HubHttpError(413, "PAYLOAD_TOO_LARGE", "Attachment exceeds the 10 MiB limit");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+function sanitizeFilename(raw: string): string {
+  const base = raw.split(/[\\/]/).pop() ?? "attachment.bin";
+  const cleaned = base.replace(/[^a-zA-Z0-9._ -]/g, "_").slice(0, 255);
+  return cleaned || "attachment.bin";
+}
+
+// Upload a binary attachment into R2 (max 10 MiB)
+app.post("/v1/networks/:networkId/attachments", async (c) => {
+  const networkId = c.req.param("networkId");
+  const auth = c.get("auth");
+  const limited = await enforceRateLimit(
+    c.env.MESSAGE_RATE_LIMITER,
+    `msg:${networkId}:${auth.deviceId ?? "admin"}`,
+    60,
+    c,
+    networkId
+  );
+  if (limited) return limited;
+
+  if (!c.env.ATTACHMENTS) {
+    return c.json(
+      {
+        error: "ATTACHMENTS_NOT_CONFIGURED",
+        message: "R2 attachment storage is not configured on this relay",
+        requestId: c.get("requestId"),
+      },
+      501
+    );
+  }
+
+  const contentLength = Number(c.req.header("Content-Length") ?? "0");
+  if (contentLength > MAX_ATTACHMENT_BYTES) {
+    throw new HubHttpError(413, "PAYLOAD_TOO_LARGE", "Attachment exceeds the 10 MiB limit");
+  }
+
+  const bytes = await readBodyWithLimit(c.req.raw, MAX_ATTACHMENT_BYTES);
+  if (bytes.byteLength === 0) {
+    throw new HubHttpError(400, "EMPTY_ATTACHMENT", "Attachment body is empty");
+  }
+
+  const filename = sanitizeFilename(
+    c.req.header("X-Attachment-Filename") ?? c.req.query("filename") ?? "attachment.bin"
+  );
+  const contentType = c.req.header("Content-Type")?.split(";")[0]?.trim() || "application/octet-stream";
+  const ttlRaw = c.req.query("ttlSeconds");
+  const ttlSeconds = Math.min(604_800, Math.max(60, ttlRaw ? Number(ttlRaw) || 86_400 : 86_400));
+
+  const digest = await crypto.subtle.digest("SHA-256", bytes.buffer as ArrayBuffer);
+  const sha256 = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+
+  const id = `att_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
+  const r2Key = `networks/${networkId}/${id}`;
+
+  await c.env.ATTACHMENTS.put(r2Key, bytes, {
+    httpMetadata: { contentType },
+    customMetadata: { networkId, attachmentId: id, filename, sha256 },
+  });
+
+  const hub = c.get("hub");
+  try {
+    const ref = await hub.registerAttachment(
+      { id, r2Key, filename, contentType, sizeBytes: bytes.byteLength, sha256, ttlSeconds },
+      auth
+    );
+    recordMetric(
+      c.env,
+      "attachment.uploaded",
+      networkId,
+      contentType.split("/")[0] ?? "binary",
+      0,
+      bytes.byteLength
+    );
+    return c.json(
+      { attachment: { ...ref, url: `/v1/networks/${networkId}/attachments/${id}` } },
+      201
+    );
+  } catch (err) {
+    // Never orphan R2 objects when DO registration fails
+    try {
+      await c.env.ATTACHMENTS.delete(r2Key);
+    } catch {
+      // best-effort cleanup
+    }
+    throw err;
+  }
+});
+
+// Stream an attachment from R2
+app.get("/v1/networks/:networkId/attachments/:attachmentId", async (c) => {
+  if (!c.env.ATTACHMENTS) {
+    return c.json(
+      {
+        error: "ATTACHMENTS_NOT_CONFIGURED",
+        message: "R2 attachment storage is not configured on this relay",
+        requestId: c.get("requestId"),
+      },
+      501
+    );
+  }
+  const meta = await c.get("hub").getAttachmentForRead(c.req.param("attachmentId"), c.get("auth"));
+  const obj = await c.env.ATTACHMENTS.get(meta.r2Key);
+  if (!obj) {
+    throw new HubHttpError(404, "ATTACHMENT_NOT_FOUND", "Attachment object missing from storage");
+  }
+  const safeFilename = meta.filename.replace(/["\r\n]/g, "_");
+  return new Response(obj.body, {
+    status: 200,
+    headers: {
+      "Content-Type": meta.contentType,
+      "Content-Length": String(meta.sizeBytes),
+      "Content-Disposition": `attachment; filename="${safeFilename}"`,
+      "X-Content-Type-Options": "nosniff",
+      "Cache-Control": "private, no-store",
+      ETag: meta.sha256,
+    },
+  });
+});
+
 // Issue a single-use 30s WebSocket ticket (avoids tokens in query strings)
 app.post("/v1/networks/:networkId/ws-ticket", async (c) => {
-  const result = await c.get("hub").createWsTicket(c.get("auth"));
+  const auth = c.get("auth");
+  const limited = await enforceRateLimit(
+    c.env.AUTH_RATE_LIMITER,
+    `wst:${c.req.param("networkId")}:${auth.deviceId ?? "admin"}`,
+    60,
+    c,
+    c.req.param("networkId")
+  );
+  if (limited) return limited;
+
+  const result = await c.get("hub").createWsTicket(auth);
   return c.json(result, 201);
 });
 
@@ -333,6 +590,7 @@ app.all("/v1/networks/:networkId/mcp", async (c) => {
   if (boundSessionId) {
     await c.get("hub").validateSessionBinding(boundSessionId, c.get("auth"));
   }
+  recordMetric(c.env, "mcp.call", c.req.param("networkId"), readOnly ? "readonly" : "full");
   return handleRemoteMcpRequest(c.req.raw, c.get("hub"), c.get("auth"), {
     readOnly,
     boundSessionId,
@@ -424,8 +682,20 @@ app.get("/v1/networks/:networkId/agents/:sessionId", async (c) => {
 
 // 3. send_message
 app.post("/v1/networks/:networkId/messages", async (c) => {
+  const networkId = c.req.param("networkId");
+  const auth = c.get("auth");
+  const limited = await enforceRateLimit(
+    c.env.MESSAGE_RATE_LIMITER,
+    `msg:${networkId}:${auth.deviceId ?? "admin"}`,
+    60,
+    c,
+    networkId
+  );
+  if (limited) return limited;
+
   const input = await parseJsonBody(c.req.raw, SendMessageInputSchema);
-  const result = await c.get("hub").sendMessage(input, c.get("auth"));
+  const result = await c.get("hub").sendMessage(input, auth);
+  recordMetric(c.env, "message.sent", networkId, result.message?.kind ?? "message");
   return c.json(result, result.deduplicated ? 200 : 201);
 });
 
@@ -448,6 +718,17 @@ app.get("/v1/networks/:networkId/agents/:sessionId/inbox", async (c) => {
 
 // 5. reply
 app.post("/v1/networks/:networkId/messages/:messageId/reply", async (c) => {
+  {
+    const networkId = c.req.param("networkId");
+    const limited = await enforceRateLimit(
+      c.env.MESSAGE_RATE_LIMITER,
+      `msg:${networkId}:${c.get("auth").deviceId ?? "admin"}`,
+      60,
+      c,
+      networkId
+    );
+    if (limited) return limited;
+  }
   const raw = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
   if (!raw || typeof raw !== "object") {
     throw new HubHttpError(400, "INVALID_JSON", "Request body must be valid JSON");
@@ -457,6 +738,7 @@ app.post("/v1/networks/:networkId/messages/:messageId/reply", async (c) => {
     messageId: c.req.param("messageId"),
   });
   const result = await c.get("hub").replyToMessage(input, c.get("auth"));
+  recordMetric(c.env, "message.replied", c.req.param("networkId"), "reply");
   return c.json(result, 201);
 });
 
@@ -470,13 +752,35 @@ app.get("/v1/networks/:networkId/messages/:messageId", async (c) => {
 
 // 7. request_task
 app.post("/v1/networks/:networkId/tasks", async (c) => {
+  const networkId = c.req.param("networkId");
+  const limited = await enforceRateLimit(
+    c.env.MESSAGE_RATE_LIMITER,
+    `msg:${networkId}:${c.get("auth").deviceId ?? "admin"}`,
+    60,
+    c,
+    networkId
+  );
+  if (limited) return limited;
+
   const input = await parseJsonBody(c.req.raw, RequestTaskInputSchema);
   const result = await c.get("hub").requestTask(input, c.get("auth"));
+  recordMetric(c.env, "task.requested", networkId, "task_request");
   return c.json(result, result.deduplicated ? 200 : 201);
 });
 
 // 8. report_result
 app.post("/v1/networks/:networkId/tasks/:taskMessageId/result", async (c) => {
+  {
+    const networkId = c.req.param("networkId");
+    const limited = await enforceRateLimit(
+      c.env.MESSAGE_RATE_LIMITER,
+      `msg:${networkId}:${c.get("auth").deviceId ?? "admin"}`,
+      60,
+      c,
+      networkId
+    );
+    if (limited) return limited;
+  }
   const raw = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
   if (!raw || typeof raw !== "object") {
     throw new HubHttpError(400, "INVALID_JSON", "Request body must be valid JSON");
@@ -486,6 +790,7 @@ app.post("/v1/networks/:networkId/tasks/:taskMessageId/result", async (c) => {
     taskMessageId: c.req.param("taskMessageId"),
   });
   const result = await c.get("hub").reportResult(input, c.get("auth"));
+  recordMetric(c.env, "task.result", c.req.param("networkId"), input.result?.status ?? "");
   return c.json(result, 201);
 });
 
@@ -506,8 +811,19 @@ app.get("/v1/networks/:networkId/agents/:sessionId/wait", async (c) => {
 
 // 10. ask_agent (send + wait-for-reply)
 app.post("/v1/networks/:networkId/ask", async (c) => {
+  const networkId = c.req.param("networkId");
+  const limited = await enforceRateLimit(
+    c.env.MESSAGE_RATE_LIMITER,
+    `msg:${networkId}:${c.get("auth").deviceId ?? "admin"}`,
+    60,
+    c,
+    networkId
+  );
+  if (limited) return limited;
+
   const input = await parseJsonBody(c.req.raw, AskAgentInputSchema);
   const result = await c.get("hub").askAgent(input, c.get("auth"));
+  recordMetric(c.env, "message.ask", networkId, "ask");
   return c.json(result, 200);
 });
 

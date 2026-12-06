@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
+import { readFileSync, statSync } from "node:fs";
 import { hostname, platform } from "node:os";
-import { resolve } from "node:path";
+import { basename, extname, resolve } from "node:path";
 import {
   createClaudeAdapter,
   generateClaudeMcpConfig,
@@ -101,7 +102,8 @@ Daemon & Integrations:
 Protocol Operations (all 8 operations):
   list-agents [--runtime <rt>] [--project <p>] [--search <q>] [--online-only]
   get-agent <sessionId>
-  send <toSessionId> <message> [--from <id>] [--subject <s>] [--idempotency-key <k>] [--ttl <sec>]
+  attach <file> [--ttl <seconds>] [--json]
+  send <toSessionId> <message> [--from <id>] [--subject <s>] [--idempotency-key <k>] [--ttl <sec>] [--attach <file>]
   inbox <sessionId> [--all] [--limit <n>]
   reply <messageId> <body> [--from <id>]
   status <messageId>
@@ -142,6 +144,52 @@ function requireConfig(configPath: string): DaemonConfig {
   return cfg;
 }
 
+const MIME_BY_EXT: Record<string, string> = {
+  ".txt": "text/plain",
+  ".md": "text/markdown",
+  ".json": "application/json",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".pdf": "application/pdf",
+  ".zip": "application/zip",
+  ".csv": "text/csv",
+  ".html": "text/html",
+  ".js": "text/javascript",
+  ".ts": "text/typescript",
+  ".py": "text/x-python",
+};
+
+async function uploadFilesAsAttachments(
+  client: AgentNetworkClient,
+  files: string[],
+  ttlSeconds?: number
+): Promise<import("@agent-network/protocol").AttachmentRef[]> {
+  const refs: import("@agent-network/protocol").AttachmentRef[] = [];
+  for (const file of files) {
+    const path = resolve(file);
+    const stat = statSync(path);
+    if (!stat.isFile()) {
+      throw new Error(`Not a file: ${file}`);
+    }
+    if (stat.size > 10 * 1024 * 1024) {
+      throw new Error(`File exceeds the 10 MiB attachment limit: ${file}`);
+    }
+    const data = readFileSync(path);
+    const filename = basename(path);
+    const contentType = MIME_BY_EXT[extname(filename).toLowerCase()] ?? "application/octet-stream";
+    refs.push(
+      await client.uploadAttachment(data, {
+        filename,
+        contentType,
+        ttlSeconds,
+      })
+    );
+  }
+  return refs;
+}
+
 export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<number> {
   const { positionals, flags } = parseCliArgs(argv);
   const cmd = positionals[0];
@@ -171,7 +219,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         const isLocalRelay = /^https?:\/\/(127\.|localhost|\[::1\])/i.test(relayUrl);
 
         const BOOTSTRAP_TIP =
-          "Tip: You can safely set or rotate BOOTSTRAP_SECRET anytime without affecting existing networks: cd apps/worker && bunx wrangler secret put BOOTSTRAP_SECRET --name agent-network (or run 'agent-net bootstrap' to do everything in one shot).";
+          "Tip: You can safely set or rotate BOOTSTRAP_SECRET anytime without affecting existing networks: cd apps/worker && bunx cf workers secrets update BOOTSTRAP_SECRET --worker agent-network --type secret_text (or run 'agent-net bootstrap' to do everything in one shot).";
 
         const promptForSecret = async (): Promise<string | undefined> => {
           const promptFn = io.promptSecret ?? readMaskedSecret;
@@ -594,6 +642,21 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         return 0;
       }
 
+      case "attach": {
+        const file = positionals[1];
+        if (!file) throw new Error("Usage: agent-net attach <file> [--ttl <seconds>] [--json]");
+        const cfg = requireConfig(configPath);
+        const client = makeClient(cfg, useAdmin, io.fetchImpl);
+        const ttl = getStringFlag(flags, "ttl") ? Number(getStringFlag(flags, "ttl")) : undefined;
+        const refs = await uploadFilesAsAttachments(client, [file], ttl);
+        const ref = refs[0]!;
+        output(
+          { attachment: ref },
+          `Uploaded ${ref.filename} (${ref.sizeBytes} bytes) as ${ref.id} — expires ${ref.expiresAt ?? "never"}`
+        );
+        return 0;
+      }
+
       case "send": {
         const toSessionId = positionals[1];
         const body = positionals.slice(2).join(" ") || getStringFlag(flags, "body");
@@ -602,6 +665,10 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         }
         const cfg = requireConfig(configPath);
         const client = makeClient(cfg, useAdmin, io.fetchImpl);
+        const attachFiles = getArrayFlag(flags, "attach");
+        const attachments = attachFiles.length
+          ? await uploadFilesAsAttachments(client, attachFiles)
+          : undefined;
         const res = await client.sendMessage({
           toSessionId,
           body,
@@ -612,6 +679,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           ttlSeconds: getStringFlag(flags, "ttl")
             ? Number(getStringFlag(flags, "ttl"))
             : undefined,
+          attachments,
         });
         output(
           res,
@@ -756,12 +824,17 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         const deadline = Date.now() + timeoutSec * 1000;
         const idempotencyKey =
           getStringFlag(flags, "idempotency-key") ?? `ask_${crypto.randomUUID()}`;
+        const askAttachFiles = getArrayFlag(flags, "attach");
+        const askAttachments = askAttachFiles.length
+          ? await uploadFilesAsAttachments(client, askAttachFiles)
+          : undefined;
         const baseInput = {
           toSessionId,
           body,
           fromSessionId: getStringFlag(flags, "from"),
           subject: getStringFlag(flags, "subject"),
           idempotencyKey,
+          attachments: askAttachments,
         };
 
         let lastResult: Awaited<ReturnType<typeof client.askAgent>> | null = null;

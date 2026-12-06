@@ -72,6 +72,7 @@ export class AgentDaemon {
   private reconnectAttempts = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private lastSyncedFingerprint: string | null = null;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private flushingOutbox = false;
   private readonly eventSubscribers = new Set<LocalEventSubscriber>();
@@ -155,11 +156,9 @@ export class AgentDaemon {
     this.heartbeatTimer = setInterval(() => {
       if (this.connected && this.ws && this.ws.readyState === WebSocket.OPEN) {
         try {
+          // "ping" is answered at the Cloudflare edge via setWebSocketAutoResponse
+          // without waking the hibernated Durable Object — no frames here.
           this.ws.send("ping");
-          this.sendWsFrame({
-            type: "session.heartbeat",
-            sessionIds: this.store.listSessions().map((s) => s.id),
-          });
         } catch {
           // Will trigger reconnect on close
         }
@@ -285,7 +284,7 @@ export class AgentDaemon {
     return sessions;
   }
 
-  async syncSessionsToRelay(): Promise<void> {
+  async syncSessionsToRelay(force = false): Promise<void> {
     const sessions = this.store.listSessions();
     if (sessions.length === 0) return;
 
@@ -304,6 +303,15 @@ export class AgentDaemon {
       policy: s.policy ?? undefined,
     }));
 
+    // Diff-based hibernation-safe sync: once policies are cleared locally after
+    // the first successful sync, the steady-state payload has policy stripped,
+    // so fingerprint that effective payload. Unchanged sessions never wake the DO.
+    const effectivePayload = payload.map((entry) => ({ ...entry, policy: undefined }));
+    const fingerprint = JSON.stringify(
+      [...effectivePayload].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+    );
+    if (!force && this.lastSyncedFingerprint === fingerprint) return;
+
     // Once a session's initial policy has been synced to the relay, ownership
     // of the policy moves to the relay (dashboard/CLI edits); clearing the local
     // copy ensures periodic syncs never clobber remote policy updates.
@@ -317,12 +325,14 @@ export class AgentDaemon {
 
     if (this.connected && this.sendWsFrame({ type: "session.sync", sessions: payload })) {
       clearSyncedPolicies();
+      this.lastSyncedFingerprint = fingerprint;
       return;
     }
 
     try {
       await this.client.syncSessions(payload);
       clearSyncedPolicies();
+      this.lastSyncedFingerprint = fingerprint;
     } catch (err) {
       this.log("warn", "http_session_sync_failed", {
         error: err instanceof Error ? err.message : String(err),
@@ -359,7 +369,8 @@ export class AgentDaemon {
         networkId: this.config.networkId,
         deviceId: this.config.deviceId,
       });
-      void this.syncSessionsToRelay();
+      this.lastSyncedFingerprint = null;
+      void this.syncSessionsToRelay(true);
       void this.flushOutbox();
     });
 

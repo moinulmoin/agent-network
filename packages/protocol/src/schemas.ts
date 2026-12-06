@@ -214,6 +214,17 @@ export const TaskResultPayloadSchema = z.object({
 });
 export type TaskResultPayload = z.infer<typeof TaskResultPayloadSchema>;
 
+export const AttachmentRefSchema = z.object({
+  id: z.string().min(1).max(128),
+  filename: z.string().min(1).max(255),
+  contentType: z.string().min(1).max(128),
+  sizeBytes: z.number().int().nonnegative().max(10 * 1024 * 1024),
+  sha256: z.string().regex(/^[a-f0-9]{64}$/),
+  expiresAt: z.string().datetime().optional(),
+  url: z.string().min(1).max(1000).optional(),
+});
+export type AttachmentRef = z.infer<typeof AttachmentRefSchema>;
+
 export const MessageEnvelopeSchema = z.object({
   id: z.string().min(1),
   networkId: z.string().min(1),
@@ -227,6 +238,7 @@ export const MessageEnvelopeSchema = z.object({
   idempotencyKey: z.string().min(1).max(128).nullable().default(null),
   subject: z.string().max(240).nullable().default(null),
   body: z.string().max(64_000),
+  attachments: z.array(AttachmentRefSchema).max(5).optional(),
   task: TaskPayloadSchema.nullable().default(null),
   result: TaskResultPayloadSchema.nullable().default(null),
   deliveryState: DeliveryStateSchema,

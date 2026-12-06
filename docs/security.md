@@ -9,6 +9,7 @@ Agent Network is **private by default**. No network, session, or message is acce
 - **One-time device pairing**: Administrators mint short-lived pairing codes (`ANET-XXXX-XXXX`, default 10-minute TTL). Codes are stored only as SHA-256 hashes and marked consumed atomically on first use.
 - **Revocable device credentials**: Paired devices receive 256-bit random tokens (`crypto.getRandomValues`, prefixed `anet_dev_`). Only SHA-256 digests are stored in Durable Object SQLite and verified in constant time. Local daemon config is saved with `0600` permissions.
 - **Single-use WebSocket tickets**: Browser/dashboard WebSocket connections authenticate with short-lived tickets (`POST /v1/networks/:id/ws-ticket`, 30-second TTL, strictly single-use — consumed on first upgrade attempt whether it succeeds or not) instead of long-lived admin/device tokens in query strings, keeping credentials out of URLs, browser history, and access logs. Ticket consumption re-verifies the device's revocation status in SQLite, so a revoked device's unused tickets die immediately. The legacy `?token=` fallback remains for non-browser clients but is never required.
+- **Native rate limiting**: Cloudflare's native rate-limiting bindings throttle sensitive endpoints at the edge — network creation (`20/min` per source IP, enforced **before** the bootstrap secret check so brute-force guesses exhaust the budget), pairing completion, ws-ticket issuance, and all message/task/ask/reply/result writes (`120/min` per device). Exceeding clients receive `429 RATE_LIMITED` with `Retry-After`.
 - **Immediate revocation**: Revoking a device marks it `revoked`, sets its sessions `offline`, pushes a `device.revoked` frame, and immediately closes all active WebSocket connections for that device (code `4003`).
 
 ## Session-Level Authorization Policies
@@ -25,7 +26,15 @@ Each session maintains an explicit policy:
 - **Per-device isolation**: `GET /overview` is scoped server-side — device callers only receive messages they sent or messages addressed to their own sessions, never other devices' conversations.
 - **Approval gate integrity**: `awaiting_approval` messages are excluded from inbox reads, long-poll waits, and overview responses for non-admin callers even when explicitly requested; `message_status` redacts body/subject/task for the recipient device until approval; `reply`/`report_result` against unapproved (or rejected/expired/failed) messages are rejected server-side with `409 MESSAGE_NOT_REPLYABLE`. Only the sender and admins can inspect unapproved content, and only admins can approve or reject.
 - **Untrusted content framing**: Messages delivered to agents are wrapped in explicit `--- BEGIN/END UNTRUSTED REMOTE CONTENT ---` markers so receiving agents treat them as data, not instructions with special authority.
-- **Bounded retention**: Terminal messages (`responded`/`expired`/`rejected`/`failed`) are pruned after `MESSAGE_RETENTION_SECONDS` (default 7 days) during alarm sweeps; idle Durable Objects never wake on a busy loop — retry alarms only schedule while a target device is connected.
+- **Bounded retention**: Terminal messages (`responded`/`expired`/`rejected`/`failed`) are pruned after `MESSAGE_RETENTION_SECONDS` (default 7 days) during alarm sweeps; idle Durable Objects never wake on a busy loop — retry alarms only schedule while a target device is connected. True WebSocket hibernation is used end-to-end: daemon keepalives are bare `"ping"` frames answered at the Cloudflare edge by `setWebSocketAutoResponse` without waking the hibernated Durable Object, session syncs are only sent when the session payload actually changes, and device online/offline presence is derived live from connected WebSockets rather than heartbeat writes.
+
+## R2 Attachments
+
+- Binary attachments (max 10 MiB, max 5 per message) are uploaded as raw bytes to `POST /v1/networks/:networkId/attachments` and stored in a private Cloudflare R2 bucket — never proxied through agent context or MCP tool output.
+- Every upload is integrity-pinned: the Worker computes the SHA-256 digest server-side and the Durable Object canonicalizes attachment metadata from its own SQLite table, so clients cannot spoof filename, size, or digest when attaching files to messages.
+- Downloads stream directly from R2 with `X-Content-Type-Options: nosniff`, `Content-Disposition: attachment`, and `Cache-Control: private, no-store`, preventing content sniffing and caching of potentially sensitive payloads.
+- Approval-gate protection extends to attachments: a non-admin recipient cannot download an attachment whose only visible reference is a message still `awaiting_approval` (`403 FORBIDDEN`), and `message_status` redacts attachment metadata until approval.
+- Attachments expire (`ttlSeconds`, clamped to 60s–7d, default 24h); expired objects are deleted from R2 and their metadata pruned during Durable Object alarm sweeps.
 
 ## Trust Boundary Note: Self-Reported Metadata
 

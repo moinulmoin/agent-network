@@ -117,6 +117,19 @@ interface MessageRow extends Record<string, SqlStorageValue> {
   submitted_at: string | null;
   responded_at: string | null;
   last_delivery_attempt_at: string | null;
+  attachments_json: string | null;
+}
+
+interface AttachmentRow extends Record<string, SqlStorageValue> {
+  id: string;
+  r2_key: string;
+  owner_device_id: string | null;
+  filename: string;
+  content_type: string;
+  size_bytes: number;
+  sha256: string;
+  created_at: string;
+  expires_at: string;
 }
 
 interface PairingCodeRow extends Record<string, SqlStorageValue> {
@@ -286,7 +299,29 @@ export class NetworkHub extends DurableObject<WorkerEnv> {
       CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_dedup
         ON messages(COALESCE(from_session_id, from_device_id, 'admin'), idempotency_key)
         WHERE idempotency_key IS NOT NULL;
+
+      CREATE TABLE IF NOT EXISTS attachments (
+        id TEXT PRIMARY KEY,
+        r2_key TEXT NOT NULL,
+        owner_device_id TEXT,
+        filename TEXT NOT NULL,
+        content_type TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        sha256 TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_attachments_expires ON attachments(expires_at);
     `);
+
+    // Safe migration for existing DO SQLite databases: add attachments_json
+    const messageColumns = this.sql
+      .exec<{ name: string }>("PRAGMA table_info(messages)")
+      .toArray()
+      .map((col) => col.name);
+    if (!messageColumns.includes("attachments_json")) {
+      this.sql.exec("ALTER TABLE messages ADD COLUMN attachments_json TEXT");
+    }
   }
 
   private getMeta(): NetworkMetaRow | null {
@@ -305,6 +340,14 @@ export class NetworkHub extends DurableObject<WorkerEnv> {
   }
 
   private mapDevice(row: DeviceRow, networkId: string): Device {
+    // Derive live presence from the Hibernatable WebSocket API — accurate across
+    // DO hibernation with zero periodic heartbeat writes.
+    const status: Device["status"] =
+      row.status === "revoked"
+        ? "revoked"
+        : this.ctx.getWebSockets(`device:${row.id}`).length > 0
+          ? "online"
+          : "offline";
     return {
       id: row.id,
       networkId,
@@ -312,7 +355,7 @@ export class NetworkHub extends DurableObject<WorkerEnv> {
       platform: row.platform,
       hostname: row.hostname,
       daemonVersion: row.daemon_version,
-      status: row.status as Device["status"],
+      status,
       lastSeenAt: row.last_seen_at,
       createdAt: row.created_at,
       revokedAt: row.revoked_at,
@@ -370,6 +413,9 @@ export class NetworkHub extends DurableObject<WorkerEnv> {
       body: row.body,
       task: row.task_json ? JSON.parse(row.task_json) : null,
       result: row.result_json ? JSON.parse(row.result_json) : null,
+      ...(row.attachments_json
+        ? { attachments: JSON.parse(row.attachments_json) as MessageEnvelope["attachments"] }
+        : {}),
       deliveryState: row.delivery_state as DeliveryState,
       deliveryAttempts: row.delivery_attempts,
       error: row.error,
@@ -548,12 +594,16 @@ export class NetworkHub extends DurableObject<WorkerEnv> {
       (row) => this.ctx.getWebSockets(`device:${row.device_id}`).length > 0
     );
 
+    const earliestAttachmentExpiry = this.sql
+      .exec<{ expires_at: string }>("SELECT MIN(expires_at) as expires_at FROM attachments")
+      .toArray()[0]?.expires_at;
+
     let nextAt: number | null = null;
-    if (earliestExpiry) {
-      const expiryMs = Date.parse(earliestExpiry);
-      if (!Number.isNaN(expiryMs)) {
-        nextAt = expiryMs;
-      }
+    for (const candidate of [earliestExpiry, earliestAttachmentExpiry]) {
+      if (!candidate) continue;
+      const expiryMs = Date.parse(candidate);
+      if (Number.isNaN(expiryMs)) continue;
+      nextAt = nextAt === null ? expiryMs : Math.min(nextAt, expiryMs);
     }
     if (hasConnectedRetryTarget) {
       const retryAt = Date.now() + RETRY_INTERVAL_MS;
@@ -718,6 +768,114 @@ export class NetworkHub extends DurableObject<WorkerEnv> {
 
   private readonly wsTickets = new Map<string, { caller: AuthContext; expiresAtMs: number }>();
 
+  async registerAttachment(
+    input: {
+      id: string;
+      r2Key: string;
+      filename: string;
+      contentType: string;
+      sizeBytes: number;
+      sha256: string;
+      ttlSeconds: number;
+    },
+    caller: AuthContext
+  ): Promise<import("@agent-network/protocol").AttachmentRef> {
+    this.requireMeta();
+    const nowIso = new Date().toISOString();
+    const expiresAt = new Date(Date.now() + input.ttlSeconds * 1000).toISOString();
+    this.sql.exec(
+      `INSERT INTO attachments (id, r2_key, owner_device_id, filename, content_type, size_bytes, sha256, created_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      input.id,
+      input.r2Key,
+      caller.deviceId ?? null,
+      input.filename,
+      input.contentType,
+      input.sizeBytes,
+      input.sha256,
+      nowIso,
+      expiresAt
+    );
+    await this.scheduleNextAlarm();
+    return {
+      id: input.id,
+      filename: input.filename,
+      contentType: input.contentType,
+      sizeBytes: input.sizeBytes,
+      sha256: input.sha256,
+      expiresAt,
+    };
+  }
+
+  async getAttachmentForRead(
+    attachmentId: string,
+    caller: AuthContext
+  ): Promise<{ r2Key: string; filename: string; contentType: string; sizeBytes: number; sha256: string }> {
+    const nowIso = new Date().toISOString();
+    const row = this.sql
+      .exec<AttachmentRow>("SELECT * FROM attachments WHERE id = ?", attachmentId)
+      .toArray()[0];
+    if (!row) {
+      throw new HubHttpError(404, "ATTACHMENT_NOT_FOUND", `Attachment '${attachmentId}' not found`);
+    }
+    if (row.expires_at <= nowIso) {
+      throw new HubHttpError(410, "ATTACHMENT_EXPIRED", `Attachment '${attachmentId}' has expired`);
+    }
+
+    if (caller.role !== "admin" && row.owner_device_id !== caller.deviceId) {
+      // Approval-gate safety: if every reference visible to this device is in an
+      // awaiting_approval message, the attachment content is still unapproved.
+      const candidates = this.sql
+        .exec<{ attachments_json: string | null; delivery_state: string; target_device_id: string | null; from_device_id: string | null }>(
+          `SELECT m.attachments_json, m.delivery_state, s.device_id as target_device_id, m.from_device_id
+           FROM messages m
+           LEFT JOIN sessions s ON s.id = m.to_session_id
+           WHERE m.attachments_json LIKE ?`,
+          `%"${attachmentId}"%`
+        )
+        .toArray();
+      let awaitingForDevice = false;
+      let visibleForDevice = false;
+      for (const candidate of candidates) {
+        if (!candidate.attachments_json) continue;
+        let refs: Array<{ id?: string }> = [];
+        try {
+          refs = JSON.parse(candidate.attachments_json) as Array<{ id?: string }>;
+        } catch {
+          continue;
+        }
+        if (!refs.some((ref) => ref.id === attachmentId)) continue;
+        const involvesDevice =
+          candidate.target_device_id === caller.deviceId ||
+          candidate.from_device_id === caller.deviceId;
+        if (!involvesDevice) continue;
+        if (candidate.delivery_state === "awaiting_approval") {
+          awaitingForDevice = true;
+        } else {
+          visibleForDevice = true;
+        }
+      }
+      if (awaitingForDevice && !visibleForDevice) {
+        throw new HubHttpError(
+          403,
+          "FORBIDDEN",
+          "Attachment belongs to a message awaiting administrator approval"
+        );
+      }
+      if (!visibleForDevice) {
+        throw new HubHttpError(403, "FORBIDDEN", "Attachment is not accessible to this device");
+      }
+    }
+
+    return {
+      r2Key: row.r2_key,
+      filename: row.filename,
+      contentType: row.content_type,
+      sizeBytes: row.size_bytes,
+      sha256: row.sha256,
+    };
+  }
+
   async createWsTicket(caller: AuthContext): Promise<{ ticket: string; expiresAt: string }> {
     const nowMs = Date.now();
     for (const [key, entry] of this.wsTickets) {
@@ -824,24 +982,25 @@ export class NetworkHub extends DurableObject<WorkerEnv> {
     const deviceToken = generateSecureToken("anet_dev", 32);
     const tokenHash = await sha256Hex(deviceToken);
 
-    // Atomic single-turn SQLite updates
-    this.sql.exec(
-      "UPDATE pairing_codes SET used_at = ? WHERE code_hash = ?",
-      nowIso,
-      codeHash
-    );
-    this.sql.exec(
-      `INSERT INTO devices (id, name, platform, hostname, daemon_version, token_hash, status, last_seen_at, created_at, revoked_at)
-       VALUES (?, ?, ?, ?, ?, ?, 'offline', ?, ?, NULL)`,
-      deviceId,
-      input.deviceName,
-      input.platform,
-      input.hostname ?? null,
-      input.daemonVersion,
-      tokenHash,
-      nowIso,
-      nowIso
-    );
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec(
+        "UPDATE pairing_codes SET used_at = ? WHERE code_hash = ?",
+        nowIso,
+        codeHash
+      );
+      this.sql.exec(
+        `INSERT INTO devices (id, name, platform, hostname, daemon_version, token_hash, status, last_seen_at, created_at, revoked_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'offline', ?, ?, NULL)`,
+        deviceId,
+        input.deviceName,
+        input.platform,
+        input.hostname ?? null,
+        input.daemonVersion,
+        tokenHash,
+        nowIso,
+        nowIso
+      );
+    });
 
     const device: Device = {
       id: deviceId,
@@ -878,17 +1037,19 @@ export class NetworkHub extends DurableObject<WorkerEnv> {
     }
 
     const nowIso = new Date().toISOString();
-    this.sql.exec(
-      "UPDATE devices SET status = 'revoked', revoked_at = ?, last_seen_at = ? WHERE id = ?",
-      nowIso,
-      nowIso,
-      deviceId
-    );
-    this.sql.exec(
-      "UPDATE sessions SET availability = 'offline', last_seen_at = ? WHERE device_id = ?",
-      nowIso,
-      deviceId
-    );
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec(
+        "UPDATE devices SET status = 'revoked', revoked_at = ?, last_seen_at = ? WHERE id = ?",
+        nowIso,
+        nowIso,
+        deviceId
+      );
+      this.sql.exec(
+        "UPDATE sessions SET availability = 'offline', last_seen_at = ? WHERE device_id = ?",
+        nowIso,
+        deviceId
+      );
+    });
 
     const sockets = this.ctx.getWebSockets(`device:${deviceId}`);
     for (const ws of sockets) {
@@ -930,7 +1091,8 @@ export class NetworkHub extends DurableObject<WorkerEnv> {
     const nowIso = new Date().toISOString();
     const results: AgentSession[] = [];
 
-    for (const input of sessions) {
+    this.ctx.storage.transactionSync(() => {
+      for (const input of sessions) {
       const existing = this.sql
         .exec<SessionRow>("SELECT * FROM sessions WHERE id = ?", input.id)
         .toArray()[0];
@@ -1003,11 +1165,6 @@ export class NetworkHub extends DurableObject<WorkerEnv> {
         );
       }
 
-      const session = this.loadSessionById(input.id, meta.network_id);
-      if (session) {
-        results.push(session);
-        this.broadcastAdmins({ type: "session.updated", session });
-      }
     }
 
     this.sql.exec(
@@ -1015,6 +1172,15 @@ export class NetworkHub extends DurableObject<WorkerEnv> {
       nowIso,
       deviceId
     );
+    });
+
+    for (const input of sessions) {
+      const session = this.loadSessionById(input.id, meta.network_id);
+      if (session) {
+        results.push(session);
+        this.broadcastAdmins({ type: "session.updated", session });
+      }
+    }
 
     return results;
   }
@@ -1187,6 +1353,8 @@ export class NetworkHub extends DurableObject<WorkerEnv> {
       idempotencyKey: string | null;
       ttlSeconds: number;
       deferWake?: boolean;
+      inSameTx?: (messageId: string, nowIso: string) => void;
+      attachments?: import("@agent-network/protocol").AttachmentRef[];
     },
     caller: AuthContext
   ): Promise<{ message: MessageEnvelope; deduplicated: boolean }> {
@@ -1250,6 +1418,42 @@ export class NetworkHub extends DurableObject<WorkerEnv> {
       }
     }
 
+    // Validate & canonicalize attachments from the attachments table so clients
+    // can never spoof filename/size/sha256 metadata.
+    let canonicalAttachments: import("@agent-network/protocol").AttachmentRef[] | null = null;
+    if (params.attachments && params.attachments.length > 0) {
+      const nowCheckIso = new Date().toISOString();
+      canonicalAttachments = [];
+      for (const ref of params.attachments) {
+        const attRow = this.sql
+          .exec<AttachmentRow>("SELECT * FROM attachments WHERE id = ?", ref.id)
+          .toArray()[0];
+        if (!attRow || attRow.expires_at <= nowCheckIso) {
+          throw new HubHttpError(
+            400,
+            "INVALID_ATTACHMENT",
+            `Attachment '${ref.id}' is unknown or expired`
+          );
+        }
+        if (caller.role !== "admin" && attRow.owner_device_id !== caller.deviceId) {
+          throw new HubHttpError(
+            403,
+            "FORBIDDEN",
+            "Cannot attach a file uploaded by another device"
+          );
+        }
+        canonicalAttachments.push({
+          id: attRow.id,
+          filename: attRow.filename,
+          contentType: attRow.content_type,
+          sizeBytes: attRow.size_bytes,
+          sha256: attRow.sha256,
+          expiresAt: attRow.expires_at,
+          url: `/v1/networks/${meta.network_id}/attachments/${attRow.id}`,
+        });
+      }
+    }
+
     const now = Date.now();
     const nowIso = new Date(now).toISOString();
     const expiresAt = new Date(now + params.ttlSeconds * 1000).toISOString();
@@ -1265,14 +1469,15 @@ export class NetworkHub extends DurableObject<WorkerEnv> {
       : "persisted";
     const approvalStatus = needsApproval ? "pending" : "not_required";
 
+    this.ctx.storage.transactionSync(() => {
     this.sql.exec(
       `INSERT INTO messages (
          id, kind, from_session_id, from_device_id, from_label, to_session_id,
          correlation_id, reply_to_message_id, idempotency_key, subject, body,
          task_json, result_json, delivery_state, approval_status, delivery_attempts,
          error, ttl_seconds, expires_at, created_at, updated_at, persisted_at,
-         received_at, submitted_at, responded_at, last_delivery_attempt_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL)`,
+         received_at, submitted_at, responded_at, last_delivery_attempt_at, attachments_json
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?)`,
       id,
       params.kind,
       params.fromSessionId,
@@ -1292,8 +1497,11 @@ export class NetworkHub extends DurableObject<WorkerEnv> {
       expiresAt,
       nowIso,
       nowIso,
-      nowIso
+      nowIso,
+      canonicalAttachments ? JSON.stringify(canonicalAttachments) : null
     );
+    params.inSameTx?.(id, nowIso);
+    });
 
     const row = this.sql
       .exec<MessageRow>("SELECT * FROM messages WHERE id = ?", id)
@@ -1339,6 +1547,7 @@ export class NetworkHub extends DurableObject<WorkerEnv> {
         replyToMessageId: null,
         idempotencyKey: input.idempotencyKey ?? null,
         ttlSeconds: input.ttlSeconds,
+        attachments: input.attachments,
       },
       caller
     );
@@ -1365,6 +1574,7 @@ export class NetworkHub extends DurableObject<WorkerEnv> {
         replyToMessageId: null,
         idempotencyKey: input.idempotencyKey ?? null,
         ttlSeconds: input.ttlSeconds,
+        attachments: input.attachments,
       },
       caller
     );
@@ -1482,24 +1692,25 @@ export class NetworkHub extends DurableObject<WorkerEnv> {
         idempotencyKey: input.idempotencyKey ?? null,
         ttlSeconds: input.ttlSeconds,
         deferWake: true,
+        attachments: input.attachments,
+        inSameTx: (_messageId, txNowIso) => {
+          this.sql.exec(
+            `UPDATE messages
+             SET delivery_state = 'responded',
+                 responded_at = COALESCE(responded_at, ?),
+                 submitted_at = COALESCE(submitted_at, ?),
+                 received_at = COALESCE(received_at, ?),
+                 updated_at = ?
+             WHERE id = ?`,
+            txNowIso,
+            txNowIso,
+            txNowIso,
+            txNowIso,
+            originalRow.id
+          );
+        },
       },
       caller
-    );
-
-    const nowIso = new Date().toISOString();
-    this.sql.exec(
-      `UPDATE messages
-       SET delivery_state = 'responded',
-           responded_at = COALESCE(responded_at, ?),
-           submitted_at = COALESCE(submitted_at, ?),
-           received_at = COALESCE(received_at, ?),
-           updated_at = ?
-       WHERE id = ?`,
-      nowIso,
-      nowIso,
-      nowIso,
-      nowIso,
-      originalRow.id
     );
 
     const updatedOriginal = this.mapMessage(
@@ -1584,24 +1795,25 @@ export class NetworkHub extends DurableObject<WorkerEnv> {
         idempotencyKey: input.idempotencyKey ?? null,
         ttlSeconds: input.ttlSeconds,
         deferWake: true,
+        attachments: input.attachments,
+        inSameTx: (_messageId, txNowIso) => {
+          this.sql.exec(
+            `UPDATE messages
+             SET delivery_state = 'responded',
+                 responded_at = COALESCE(responded_at, ?),
+                 submitted_at = COALESCE(submitted_at, ?),
+                 received_at = COALESCE(received_at, ?),
+                 updated_at = ?
+             WHERE id = ?`,
+            txNowIso,
+            txNowIso,
+            txNowIso,
+            txNowIso,
+            taskRow.id
+          );
+        },
       },
       caller
-    );
-
-    const nowIso = new Date().toISOString();
-    this.sql.exec(
-      `UPDATE messages
-       SET delivery_state = 'responded',
-           responded_at = COALESCE(responded_at, ?),
-           submitted_at = COALESCE(submitted_at, ?),
-           received_at = COALESCE(received_at, ?),
-           updated_at = ?
-       WHERE id = ?`,
-      nowIso,
-      nowIso,
-      nowIso,
-      nowIso,
-      taskRow.id
     );
 
     const updatedTask = this.mapMessage(
@@ -1663,6 +1875,7 @@ export class NetworkHub extends DurableObject<WorkerEnv> {
         body: "[Awaiting administrator approval]",
         subject: null,
         task: null,
+        attachments: undefined,
       };
     }
 
@@ -1793,17 +2006,18 @@ export class NetworkHub extends DurableObject<WorkerEnv> {
     }
 
     const nowIso = new Date().toISOString();
-    this.sql.exec(
-      `UPDATE messages
-       SET approval_status = 'approved', delivery_state = 'persisted', updated_at = ?
-       WHERE id = ?`,
-      nowIso,
-      messageId
-    );
-
-    const refreshed = this.sql
-      .exec<MessageRow>("SELECT * FROM messages WHERE id = ?", messageId)
-      .toArray()[0]!;
+    const refreshed = this.ctx.storage.transactionSync(() => {
+      this.sql.exec(
+        `UPDATE messages
+         SET approval_status = 'approved', delivery_state = 'persisted', updated_at = ?
+         WHERE id = ?`,
+        nowIso,
+        messageId
+      );
+      return this.sql
+        .exec<MessageRow>("SELECT * FROM messages WHERE id = ?", messageId)
+        .toArray()[0]!;
+    });
     const envelope = this.mapMessage(refreshed, meta.network_id);
     const target = this.loadSessionById(envelope.toSessionId, meta.network_id);
     if (target) {
@@ -1832,21 +2046,20 @@ export class NetworkHub extends DurableObject<WorkerEnv> {
     }
 
     const nowIso = new Date().toISOString();
-    this.sql.exec(
-      `UPDATE messages
-       SET approval_status = 'rejected', delivery_state = 'rejected', error = ?, updated_at = ?
-       WHERE id = ?`,
-      reason ?? "Rejected by administrator",
-      nowIso,
-      messageId
-    );
-
-    const updated = this.mapMessage(
-      this.sql
+    const updatedRow = this.ctx.storage.transactionSync(() => {
+      this.sql.exec(
+        `UPDATE messages
+         SET approval_status = 'rejected', delivery_state = 'rejected', error = ?, updated_at = ?
+         WHERE id = ?`,
+        reason ?? "Rejected by administrator",
+        nowIso,
+        messageId
+      );
+      return this.sql
         .exec<MessageRow>("SELECT * FROM messages WHERE id = ?", messageId)
-        .toArray()[0]!,
-      meta.network_id
-    );
+        .toArray()[0]!;
+    });
+    const updated = this.mapMessage(updatedRow, meta.network_id);
     this.notifyStatusUpdate(updated);
     return updated;
   }
@@ -2072,6 +2285,7 @@ export class NetworkHub extends DurableObject<WorkerEnv> {
         body: input.body,
         idempotencyKey: input.idempotencyKey,
         ttlSeconds: input.ttlSeconds,
+        attachments: input.attachments,
       },
       caller
     );
@@ -2470,6 +2684,29 @@ export class NetworkHub extends DurableObject<WorkerEnv> {
       const target = this.loadSessionById(row.to_session_id, meta.network_id);
       if (!target) continue;
       this.attemptDeliverToDevice(this.mapMessage(row, meta.network_id), target, false);
+    }
+
+    // R2 attachment retention: delete expired objects from R2 and prune their rows
+    const nowIso = new Date().toISOString();
+    const expiredAttachments = this.sql
+      .exec<AttachmentRow>(
+        "SELECT * FROM attachments WHERE expires_at <= ? ORDER BY expires_at ASC LIMIT 50",
+        nowIso
+      )
+      .toArray();
+    if (expiredAttachments.length > 0) {
+      const keys = expiredAttachments.map((att) => att.r2_key);
+      try {
+        await this.env.ATTACHMENTS?.delete(keys);
+      } catch {
+        // R2 cleanup failure must not break the alarm; rows are retried next sweep
+      }
+      const ids = expiredAttachments.map((att) => att.id);
+      this.ctx.storage.transactionSync(() => {
+        for (const attId of ids) {
+          this.sql.exec("DELETE FROM attachments WHERE id = ? AND expires_at <= ?", attId, nowIso);
+        }
+      });
     }
 
     await this.scheduleNextAlarm();

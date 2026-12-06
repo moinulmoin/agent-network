@@ -729,7 +729,7 @@ export async function runBootstrapCommand(ctx: CliContext): Promise<number> {
 
   const plannedSteps = [
     ...(skipDeploy ? [] : ["bun run deploy  (build dashboard + deploy Worker)"]),
-    "wrangler secret put BOOTSTRAP_SECRET --name agent-network  (secret piped via stdin, never printed)",
+    "cf workers secrets update BOOTSTRAP_SECRET --worker agent-network --type secret_text  (secret piped via stdin, never printed; wrangler fallback)",
     `agent-net init --url <relay> --network ${networkId}`,
   ];
 
@@ -756,12 +756,35 @@ export async function runBootstrapCommand(ctx: CliContext): Promise<number> {
     throw new Error("Could not determine relay URL — pass --url <https://your-worker.workers.dev>.");
   }
 
-  const secretPut = await exec(
-    ["bunx", "wrangler", "secret", "put", "BOOTSTRAP_SECRET", "--name", "agent-network"],
+  const workerName = "agent-network";
+  // Prefer the cf CLI; fall back to wrangler when cf is unavailable/unsupported.
+  let secretPut = await exec(
+    [
+      "bunx",
+      "cf",
+      "workers",
+      "secrets",
+      "update",
+      "BOOTSTRAP_SECRET",
+      "--worker",
+      workerName,
+      "--type",
+      "secret_text",
+    ],
     { cwd: workerDir, stdin: `${bootstrapSecret}\n` }
   );
   if (secretPut.exitCode !== 0) {
-    throw new Error(`Failed to set BOOTSTRAP_SECRET: ${secretPut.stderr.trim() || "wrangler error"}`);
+    // wrangler fallback: covers cf missing/unsupported as well as transient cf errors
+    const fallback = await exec(
+      ["bunx", "wrangler", "secret", "put", "BOOTSTRAP_SECRET", "--name", workerName],
+      { cwd: workerDir, stdin: `${bootstrapSecret}\n` }
+    );
+    if (fallback.exitCode === 0) {
+      secretPut = fallback;
+    }
+  }
+  if (secretPut.exitCode !== 0) {
+    throw new Error(`Failed to set BOOTSTRAP_SECRET: ${secretPut.stderr.trim() || "secret upload error"}`);
   }
 
   // Now pair this machine into the network (reuses the init flow)

@@ -1757,3 +1757,421 @@ describe("WebSocket tickets & SQL-level inbox filtering", () => {
     expect(states).not.toContain("responded");
   });
 });
+
+describe("Cloudflare platform bindings", () => {
+  it("GET /health exposes versionId/versionTag fields cleanly", async () => {
+    const res = await exports.default.fetch("http://example.com/health");
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as Record<string, any>;
+    expect("versionId" in data).toBe(true);
+    expect("versionTag" in data).toBe(true);
+    expect(data.protocolVersion).toBeTruthy();
+  });
+
+  it("returns 429 RATE_LIMITED with Retry-After when the auth rate limiter blocks network creation", async () => {
+    const limitedEnv = {
+      ...env,
+      AUTH_RATE_LIMITER: { limit: async () => ({ success: false }) },
+    } as unknown as typeof env;
+    const ctx = createExecutionContext();
+    const res = await workerEntry.fetch(
+      new Request("http://example.com/v1/networks", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "CF-Connecting-IP": "203.0.113.7" },
+        body: JSON.stringify({
+          networkId: `rl-${crypto.randomUUID().slice(0, 8)}`,
+          displayName: "Rate Limited",
+        }),
+      }),
+      limitedEnv,
+      ctx
+    );
+    expect(res.status).toBe(429);
+    expect(res.headers.get("Retry-After")).toBe("60");
+    const data = (await res.json()) as Record<string, any>;
+    expect(data.error).toBe("RATE_LIMITED");
+    expect(data.retryAfterSeconds).toBe(60);
+  });
+
+  it("returns 429 on message sends when the message rate limiter blocks, but allows normal flow otherwise", async () => {
+    // Set up a network + device + session with the real (unbound => no-op) limiters
+    const netId = `rlm-${crypto.randomUUID().slice(0, 8)}`;
+    const { data: net } = await jsonPost("/v1/networks", {
+      networkId: netId,
+      displayName: "Msg RL",
+    });
+    const adminToken = net.adminToken as string;
+    const { data: pc } = await jsonPost(
+      `/v1/networks/${netId}/pairing/codes`,
+      { deviceNameHint: "RlBox" },
+      adminToken
+    );
+    const { data: paired } = await jsonPost(`/v1/networks/${netId}/pairing/complete`, {
+      code: pc.code,
+      deviceName: "RlBox",
+      platform: "linux",
+    });
+    const deviceToken = paired.deviceToken as string;
+    await jsonPost(
+      `/v1/networks/${netId}/sessions/sync`,
+      {
+        sessions: [
+          {
+            id: "codex:rl:s1",
+            runtime: "codex",
+            name: "RL Session",
+            availability: "available",
+            capabilities: [],
+          },
+        ],
+      },
+      deviceToken
+    );
+
+    // Normal send works without limiter bindings
+    const okSend = await jsonPost(
+      `/v1/networks/${netId}/messages`,
+      { toSessionId: "codex:rl:s1", body: "hi" },
+      adminToken
+    );
+    expect(okSend.status).toBe(201);
+
+    // Same send with a blocking MESSAGE_RATE_LIMITER -> 429
+    const limitedEnv = {
+      ...env,
+      MESSAGE_RATE_LIMITER: { limit: async () => ({ success: false }) },
+    } as unknown as typeof env;
+    const ctx = createExecutionContext();
+    const res = await workerEntry.fetch(
+      new Request(`http://example.com/v1/networks/${netId}/messages`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminToken}`,
+          "CF-Connecting-IP": "203.0.113.8",
+        },
+        body: JSON.stringify({ toSessionId: "codex:rl:s1", body: "blocked" }),
+      }),
+      limitedEnv,
+      ctx
+    );
+    expect(res.status).toBe(429);
+    expect(res.headers.get("Retry-After")).toBe("60");
+    const data = (await res.json()) as Record<string, any>;
+    expect(data.error).toBe("RATE_LIMITED");
+
+    // And a permitting limiter passes through to normal handling
+    const openEnv = {
+      ...env,
+      MESSAGE_RATE_LIMITER: { limit: async () => ({ success: true }) },
+    } as unknown as typeof env;
+    const ctx2 = createExecutionContext();
+    const res2 = await workerEntry.fetch(
+      new Request(`http://example.com/v1/networks/${netId}/messages`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminToken}`,
+          "CF-Connecting-IP": "203.0.113.9",
+        },
+        body: JSON.stringify({ toSessionId: "codex:rl:s1", body: "allowed" }),
+      }),
+      openEnv,
+      ctx2
+    );
+    expect(res2.status).toBe(201);
+  });
+
+  it("rate-limits bootstrap secret brute-force attempts before checking the secret", async () => {
+    const ip = `198.51.100.${Math.floor(Math.random() * 200) + 1}`;
+    let saw429 = false;
+    let lastStatus = 0;
+    for (let i = 0; i < 22; i++) {
+      const res = await exports.default.fetch("http://example.com/v1/networks", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": ip,
+          "X-Bootstrap-Secret": "wrong-secret",
+        },
+        body: JSON.stringify({ networkId: `bf-${crypto.randomUUID().slice(0, 8)}`, displayName: "BF" }),
+      });
+      lastStatus = res.status;
+      if (res.status === 429) {
+        saw429 = true;
+        const data = (await res.json()) as Record<string, any>;
+        expect(data.error).toBe("RATE_LIMITED");
+        expect(res.headers.get("Retry-After")).toBe("60");
+        break;
+      }
+    }
+    expect(saw429, `expected eventual 429 (last status ${lastStatus})`).toBe(true);
+  });
+
+  it("uploads attachments, attaches them to messages, and downloads exact bytes with safe headers", async () => {
+    const netId = `att-${crypto.randomUUID().slice(0, 8)}`;
+    const created = await jsonPost("/v1/networks", { networkId: netId, displayName: "Att Net" });
+    expect(created.status).toBe(201);
+    const adminToken = created.data.adminToken as string;
+
+    const pairing = await jsonPost(`/v1/networks/${netId}/pairing/codes`, { deviceNameHint: "dev" }, adminToken);
+    const paired = await jsonPost(`/v1/networks/${netId}/pairing/complete`, {
+      code: pairing.data.code,
+      deviceName: "dev",
+      platform: "linux",
+    });
+    const devToken = paired.data.deviceToken as string;
+    await jsonPost(
+      `/v1/networks/${netId}/sessions/sync`,
+      { sessions: [{ id: "sess:recv", runtime: "codex", name: "recv" }] },
+      devToken
+    );
+
+    // Upload raw bytes
+    const payload = new Uint8Array([0, 1, 2, 3, 250, 251, 252, 253]);
+    const upRes = await exports.default.fetch(`http://example.com/v1/networks/${netId}/attachments`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${devToken}`,
+        "Content-Type": "application/octet-stream",
+        "X-Attachment-Filename": "blob.bin",
+      },
+      body: payload,
+    });
+    expect(upRes.status).toBe(201);
+    const upData = (await upRes.json()) as Record<string, any>;
+    const ref = upData.attachment;
+    expect(ref.id).toMatch(/^att_/);
+    expect(ref.filename).toBe("blob.bin");
+    expect(ref.sizeBytes).toBe(8);
+    expect(ref.sha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(ref.url).toBe(`/v1/networks/${netId}/attachments/${ref.id}`);
+
+    // Attach to a message
+    const sent = await jsonPost(
+      `/v1/networks/${netId}/messages`,
+      { toSessionId: "sess:recv", body: "see attached", attachments: [ref] },
+      devToken
+    );
+    expect(sent.status).toBe(201);
+    expect(sent.data.message.attachments).toHaveLength(1);
+    expect(sent.data.message.attachments[0].id).toBe(ref.id);
+
+    // Download exact bytes
+    const dlRes = await exports.default.fetch(
+      `http://example.com/v1/networks/${netId}/attachments/${ref.id}`,
+      { headers: { Authorization: `Bearer ${devToken}` } }
+    );
+    expect(dlRes.status).toBe(200);
+    expect(dlRes.headers.get("Content-Type")).toBe("application/octet-stream");
+    expect(dlRes.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    expect(dlRes.headers.get("Content-Disposition")).toContain("attachment");
+    expect(dlRes.headers.get("Content-Disposition")).toContain("blob.bin");
+    expect(dlRes.headers.get("Cache-Control")).toBe("private, no-store");
+    expect(dlRes.headers.get("ETag")).toBe(ref.sha256);
+    const dlBytes = new Uint8Array(await dlRes.arrayBuffer());
+    expect(Array.from(dlBytes)).toEqual(Array.from(payload));
+  });
+
+  it("rejects uploads over 10 MiB with 413 PAYLOAD_TOO_LARGE", async () => {
+    const netId = `att413-${crypto.randomUUID().slice(0, 8)}`;
+    const created = await jsonPost("/v1/networks", { networkId: netId, displayName: "Att413" });
+    const adminToken = created.data.adminToken as string;
+
+    // Oversized via Content-Length header without sending the bytes
+    const res = await exports.default.fetch(`http://example.com/v1/networks/${netId}/attachments`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        "Content-Type": "application/octet-stream",
+        "X-Attachment-Filename": "big.bin",
+        "Content-Length": String(10 * 1024 * 1024 + 1),
+      },
+      body: new Uint8Array(16),
+    });
+    expect(res.status).toBe(413);
+    const data = (await res.json()) as Record<string, any>;
+    expect(data.error).toBe("PAYLOAD_TOO_LARGE");
+  });
+
+  it("protects approval-gated attachments: 403 for recipient before approval, redacted in status, downloadable after approval", async () => {
+    const netId = `attg-${crypto.randomUUID().slice(0, 8)}`;
+    const created = await jsonPost("/v1/networks", { networkId: netId, displayName: "AttGate" });
+    const adminToken = created.data.adminToken as string;
+
+    // sender device A
+    const pairingA = await jsonPost(`/v1/networks/${netId}/pairing/codes`, {}, adminToken);
+    const pairedA = await jsonPost(`/v1/networks/${netId}/pairing/complete`, {
+      code: pairingA.data.code, deviceName: "A", platform: "linux",
+    });
+    const devAToken = pairedA.data.deviceToken as string;
+    // recipient device B with approval-gated session
+    const pairingB = await jsonPost(`/v1/networks/${netId}/pairing/codes`, {}, adminToken);
+    const pairedB = await jsonPost(`/v1/networks/${netId}/pairing/complete`, {
+      code: pairingB.data.code, deviceName: "B", platform: "linux",
+    });
+    const devBToken = pairedB.data.deviceToken as string;
+
+    await jsonPost(
+      `/v1/networks/${netId}/sessions/sync`,
+      { sessions: [{ id: "sess:gated", runtime: "hermes", name: "gated", policy: { requireApproval: true, allowContactFrom: "all" } }] },
+      devBToken
+    );
+    await jsonPost(
+      `/v1/networks/${netId}/sessions/sync`,
+      { sessions: [{ id: "sess:sender", runtime: "codex", name: "sender" }] },
+      devAToken
+    );
+
+    // Upload as device A
+    const upRes = await exports.default.fetch(`http://example.com/v1/networks/${netId}/attachments`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${devAToken}`,
+        "Content-Type": "text/plain",
+        "X-Attachment-Filename": "secret.txt",
+      },
+      body: "sensitive",
+    });
+    expect(upRes.status).toBe(201);
+    const ref = ((await upRes.json()) as Record<string, any>).attachment;
+
+    // Send gated message with attachment
+    const sent = await jsonPost(
+      `/v1/networks/${netId}/messages`,
+      { toSessionId: "sess:gated", body: "approval plz", attachments: [ref] },
+      devAToken
+    );
+    expect(sent.status).toBe(201);
+    expect(sent.data.message.deliveryState).toBe("awaiting_approval");
+    const messageId = sent.data.message.id as string;
+
+    // Recipient device B cannot download yet
+    const dlBlocked = await exports.default.fetch(
+      `http://example.com/v1/networks/${netId}/attachments/${ref.id}`,
+      { headers: { Authorization: `Bearer ${devBToken}` } }
+    );
+    expect(dlBlocked.status).toBe(403);
+
+    // message_status redacts attachments for the recipient before approval
+    const statusBefore = await jsonGet(`/v1/networks/${netId}/messages/${messageId}`, devBToken);
+    expect(statusBefore.status).toBe(200);
+    expect(statusBefore.data.message.body).toBe("[Awaiting administrator approval]");
+    expect(statusBefore.data.message.attachments).toBeUndefined();
+
+    // Admin approves
+    const approved = await jsonPost(`/v1/networks/${netId}/messages/${messageId}/approve`, {}, adminToken);
+    expect(approved.status).toBe(200);
+
+    // Now recipient can download exact bytes
+    const dlAfter = await exports.default.fetch(
+      `http://example.com/v1/networks/${netId}/attachments/${ref.id}`,
+      { headers: { Authorization: `Bearer ${devBToken}` } }
+    );
+    expect(dlAfter.status).toBe(200);
+    expect(await dlAfter.text()).toBe("sensitive");
+  });
+
+  it("rejects unknown attachment IDs in message input with 400 INVALID_ATTACHMENT", async () => {
+    const netId = `attu-${crypto.randomUUID().slice(0, 8)}`;
+    const created = await jsonPost("/v1/networks", { networkId: netId, displayName: "AttU" });
+    const adminToken = created.data.adminToken as string;
+    const pairing = await jsonPost(`/v1/networks/${netId}/pairing/codes`, {}, adminToken);
+    const paired = await jsonPost(`/v1/networks/${netId}/pairing/complete`, {
+      code: pairing.data.code, deviceName: "dev", platform: "linux",
+    });
+    const devToken = paired.data.deviceToken as string;
+    await jsonPost(
+      `/v1/networks/${netId}/sessions/sync`,
+      { sessions: [{ id: "sess:x", runtime: "codex", name: "x" }] },
+      devToken
+    );
+
+    const sent = await jsonPost(
+      `/v1/networks/${netId}/messages`,
+      {
+        toSessionId: "sess:x",
+        body: "bad attach",
+        attachments: [{
+          id: "att_nonexistent0000000",
+          filename: "fake.txt",
+          contentType: "text/plain",
+          sizeBytes: 3,
+          sha256: "0".repeat(64),
+        }],
+      },
+      devToken
+    );
+    expect(sent.status).toBe(400);
+    expect(sent.data.error).toBe("INVALID_ATTACHMENT");
+  });
+
+  it("denies unrelated third devices both downloading and re-attaching other devices' attachments", async () => {
+    const netId = `attiso-${crypto.randomUUID().slice(0, 8)}`;
+    const created = await jsonPost("/v1/networks", { networkId: netId, displayName: "AttIso" });
+    const adminToken = created.data.adminToken as string;
+
+    async function pairDevice(name: string): Promise<string> {
+      const pairing = await jsonPost(`/v1/networks/${netId}/pairing/codes`, {}, adminToken);
+      const paired = await jsonPost(`/v1/networks/${netId}/pairing/complete`, {
+        code: pairing.data.code, deviceName: name, platform: "linux",
+      });
+      return paired.data.deviceToken as string;
+    }
+    const devAToken = await pairDevice("A");
+    await pairDevice("B");
+    const devCToken = await pairDevice("C");
+
+    await jsonPost(
+      `/v1/networks/${netId}/sessions/sync`,
+      { sessions: [{ id: "sess:b", runtime: "codex", name: "b" }] },
+      devAToken
+    );
+    await jsonPost(
+      `/v1/networks/${netId}/sessions/sync`,
+      { sessions: [{ id: "sess:c", runtime: "codex", name: "c" }] },
+      devCToken
+    );
+
+    // deviceA uploads and sends to sess:b
+    const upRes = await exports.default.fetch(`http://example.com/v1/networks/${netId}/attachments`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${devAToken}`,
+        "Content-Type": "text/plain",
+        "X-Attachment-Filename": "private.txt",
+      },
+      body: "for-b-only",
+    });
+    expect(upRes.status).toBe(201);
+    const ref = ((await upRes.json()) as Record<string, any>).attachment;
+    const sent = await jsonPost(
+      `/v1/networks/${netId}/messages`,
+      { toSessionId: "sess:b", body: "private file", attachments: [ref] },
+      devAToken
+    );
+    expect(sent.status).toBe(201);
+
+    // deviceC cannot download it
+    const dlBlocked = await exports.default.fetch(
+      `http://example.com/v1/networks/${netId}/attachments/${ref.id}`,
+      { headers: { Authorization: `Bearer ${devCToken}` } }
+    );
+    expect(dlBlocked.status).toBe(403);
+    const dlData = (await dlBlocked.json()) as Record<string, any>;
+    expect(dlData.error).toBe("FORBIDDEN");
+
+    // deviceC cannot attach it to its own message
+    const attachAttempt = await jsonPost(
+      `/v1/networks/${netId}/messages`,
+      {
+        toSessionId: "sess:c",
+        body: "stolen attach",
+        attachments: [{ ...ref }],
+      },
+      devCToken
+    );
+    expect(attachAttempt.status).toBe(403);
+    expect(attachAttempt.data.error).toBe("FORBIDDEN");
+  });
+});

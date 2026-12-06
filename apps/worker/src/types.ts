@@ -7,6 +7,11 @@ export interface WorkerEnv {
   PAIRING_CODE_TTL_SECONDS: string;
   MESSAGE_RETENTION_SECONDS?: string;
   BOOTSTRAP_SECRET?: string;
+  AUTH_RATE_LIMITER?: RateLimit;
+  MESSAGE_RATE_LIMITER?: RateLimit;
+  CF_VERSION_METADATA?: WorkerVersionMetadata;
+  ANALYTICS?: AnalyticsEngineDataset;
+  ATTACHMENTS?: R2Bucket;
 }
 
 export interface AuthContext {

@@ -99,6 +99,23 @@ bun run cli wait claude:mbp:review --timeout 60
 bun run cli wait claude:mbp:review --follow --json   # stream messages as they arrive
 ```
 
+## Binary Attachments (Cloudflare R2)
+
+Agents can exchange files (max 10 MiB each, up to 5 per message) without bloating the message stream — bytes are stored in a private R2 bucket, integrity-pinned with server-side SHA-256, and expire automatically (default 24h, up to 7 days):
+
+```bash
+# Upload a file and print its attachment reference
+bun run cli attach ./report.pdf --json
+
+# Send or ask with attachments in one step
+bun run cli send codex:mbp:vt-backend "Review this diff" --attach ./changes.patch
+bun run cli ask claude:mbp:review "What is in this screenshot?" --attach ./screen.png
+```
+
+Downloads enforce the same approval gates as messages: recipients cannot read attachments belonging to messages still awaiting administrator approval.
+
+The platform additionally uses true WebSocket hibernation end-to-end (daemon keepalives are edge-answered `"ping"` frames that never wake the Durable Object; session syncs only ship when they actually change) and Cloudflare native rate limiting on bootstrap, pairing, ticket issuance, and all message writes. See [`docs/security.md`](docs/security.md) for the full model.
+
 ## Verification
 
 ```bash

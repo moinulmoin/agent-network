@@ -27,6 +27,17 @@ export default defineConfig({
 				worker: "agent-network",
 				exportName: "NetworkHub",
 			}),
+			AUTH_RATE_LIMITER: bindings.rateLimit({
+				namespace: "1001",
+				simple: { limit: 20, period: 60 },
+			}),
+			MESSAGE_RATE_LIMITER: bindings.rateLimit({
+				namespace: "1002",
+				simple: { limit: 120, period: 60 },
+			}),
+			CF_VERSION_METADATA: bindings.versionMetadata(),
+			ATTACHMENTS: bindings.r2({ name: "agent-network-attachments" }),
+			ANALYTICS: bindings.analyticsEngineDataset({ name: "agent_network_events" }),
 		},
 		exports: {
 			NetworkHub: exports.durableObject({

@@ -10,6 +10,7 @@ import {
   SessionPolicyPatchSchema,
   TaskPayloadSchema,
   TaskResultPayloadSchema,
+  AttachmentRefSchema,
 } from "./schemas";
 
 // 1. list_agents
@@ -53,6 +54,7 @@ export const SendMessageInputSchema = z.object({
   fromLabel: z.string().min(1).max(160).optional(),
   subject: z.string().max(240).optional(),
   body: z.string().min(1).max(64_000),
+  attachments: z.array(AttachmentRefSchema).max(5).optional(),
   correlationId: z.string().min(1).optional(),
   idempotencyKey: z.string().min(1).max(128).optional(),
   ttlSeconds: z.number().int().min(30).max(604_800).default(86_400),
@@ -88,6 +90,7 @@ export const ReplyInputSchema = z.object({
   fromSessionId: z.string().min(1).optional(),
   fromLabel: z.string().min(1).max(160).optional(),
   body: z.string().min(1).max(64_000),
+  attachments: z.array(AttachmentRefSchema).max(5).optional(),
   idempotencyKey: z.string().min(1).max(128).optional(),
   ttlSeconds: z.number().int().min(30).max(604_800).default(86_400),
 });
@@ -117,6 +120,7 @@ export const RequestTaskInputSchema = z.object({
   fromSessionId: z.string().min(1).optional(),
   fromLabel: z.string().min(1).max(160).optional(),
   task: TaskPayloadSchema,
+  attachments: z.array(AttachmentRefSchema).max(5).optional(),
   correlationId: z.string().min(1).optional(),
   idempotencyKey: z.string().min(1).max(128).optional(),
   ttlSeconds: z.number().int().min(30).max(604_800).default(86_400),
@@ -135,6 +139,7 @@ export const ReportResultInputSchema = z.object({
   fromSessionId: z.string().min(1).optional(),
   fromLabel: z.string().min(1).max(160).optional(),
   result: TaskResultPayloadSchema,
+  attachments: z.array(AttachmentRefSchema).max(5).optional(),
   idempotencyKey: z.string().min(1).max(128).optional(),
   ttlSeconds: z.number().int().min(30).max(604_800).default(86_400),
 });
@@ -254,6 +259,7 @@ export const AskAgentInputSchema = z.object({
   fromLabel: z.string().min(1).max(160).optional(),
   subject: z.string().max(240).optional(),
   body: z.string().min(1).max(64_000),
+  attachments: z.array(AttachmentRefSchema).max(5).optional(),
   timeoutMs: z.number().int().min(500).max(25_000).default(20_000),
   idempotencyKey: z.string().min(1).max(128).optional(),
   ttlSeconds: z.number().int().min(30).max(604_800).default(86_400),

@@ -1,5 +1,6 @@
 import {
   type AgentSession,
+  type AttachmentRef,
   type AskAgentInput,
   type AskAgentOutput,
   type CheckInboxInput,
@@ -181,6 +182,66 @@ export class AgentNetworkClient {
 
   health(): Promise<{ ok: boolean; service: string; protocolVersion: string }> {
     return this.request("GET", "/health");
+  }
+
+  async uploadAttachment(
+    data: Uint8Array | ArrayBuffer | Blob | string,
+    options: { filename: string; contentType?: string; ttlSeconds?: number }
+  ): Promise<AttachmentRef> {
+    let bytes: Uint8Array;
+    if (typeof data === "string") {
+      bytes = new TextEncoder().encode(data);
+    } else if (data instanceof ArrayBuffer) {
+      bytes = new Uint8Array(data);
+    } else if (typeof Blob !== "undefined" && data instanceof Blob) {
+      bytes = new Uint8Array(await data.arrayBuffer());
+    } else {
+      bytes = data as Uint8Array;
+    }
+    const params = new URLSearchParams();
+    if (options.ttlSeconds !== undefined) params.set("ttlSeconds", String(options.ttlSeconds));
+    const qs = params.toString();
+    const url = `${this.baseUrl}/v1/networks/${encodeURIComponent(this.networkId)}/attachments${qs ? `?${qs}` : ""}`;
+    const res = await this.fetchFn(url, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${this.token}`,
+        "Content-Type": options.contentType ?? "application/octet-stream",
+        "X-Attachment-Filename": options.filename,
+      },
+      body: bytes as unknown as NonNullable<RequestInit["body"]>,
+    });
+    const out = await handleJsonResponse<{ attachment: AttachmentRef }>(res);
+    return out.attachment;
+  }
+
+  async downloadAttachment(
+    attachmentId: string
+  ): Promise<{ data: ArrayBuffer; contentType: string; filename: string }> {
+    const url = `${this.baseUrl}/v1/networks/${encodeURIComponent(this.networkId)}/attachments/${encodeURIComponent(attachmentId)}`;
+    const res = await this.fetchFn(url, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${this.token}` },
+    });
+    if (!res.ok) {
+      let message = `Request failed with status ${res.status}`;
+      let code = "ATTACHMENT_ERROR";
+      try {
+        const body = (await res.json()) as { error?: string; message?: string };
+        if (body.error) code = body.error;
+        if (body.message) message = body.message;
+      } catch {
+        // ignore parse failure
+      }
+      throw new AgentNetworkApiError(res.status, code, message);
+    }
+    const disposition = res.headers.get("Content-Disposition") ?? "";
+    const match = /filename="([^"]+)"/.exec(disposition);
+    return {
+      data: await res.arrayBuffer(),
+      contentType: res.headers.get("Content-Type") ?? "application/octet-stream",
+      filename: match?.[1] ?? "attachment.bin",
+    };
   }
 
   // ---- Control Plane ----

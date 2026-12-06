@@ -36,7 +36,7 @@ Deploying is `bun run deploy` (dashboard build + `cf deploy`). Production requir
 `BOOTSTRAP_SECRET` secret set once via:
 
 ```bash
-bunx wrangler secret put BOOTSTRAP_SECRET --name agent-network
+bunx cf workers secrets update BOOTSTRAP_SECRET --worker agent-network --type secret_text
 ```
 
 Without it the worker fails closed (503) in production — this is intentional.

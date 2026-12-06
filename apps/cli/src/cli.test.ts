@@ -733,3 +733,100 @@ describe("agent-net bootstrap --dry-run", () => {
     expect(out.join("\n")).not.toMatch(/\b[0-9a-f]{64}\b/);
   });
 });
+
+describe("CLI attachments", () => {
+  it("agent-net attach uploads a file and prints the attachment reference", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "anet-attach-test-"));
+    cliTempDirs.push(dir);
+    const filePath = join(dir, "hello.txt");
+    await Bun.write(filePath, "hello world");
+
+    const configPath = writeTestConfig();
+    const uploads: Array<{ filename: string | null; contentType: string | null; size: number }> = [];
+    const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
+      const u = typeof url === "string" ? url : url instanceof URL ? url.toString() : url.url;
+      if (u.includes("/attachments") && init?.method === "POST") {
+        const headers = new Headers(init.headers as never);
+        uploads.push({
+          filename: headers.get("X-Attachment-Filename"),
+          contentType: headers.get("Content-Type"),
+          size: (init.body as Uint8Array).byteLength,
+        });
+        return new Response(
+          JSON.stringify({
+            attachment: {
+              id: "att_test123",
+              filename: "hello.txt",
+              contentType: "text/plain",
+              sizeBytes: 11,
+              sha256: "a".repeat(64),
+              url: `/v1/networks/net-cli/attachments/att_test123`,
+            },
+          }),
+          { status: 201, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response(JSON.stringify({ error: "NOT_FOUND" }), { status: 404 });
+    }) as typeof fetch;
+
+    const out: string[] = [];
+    const err: string[] = [];
+    const code = await runCli(["attach", filePath, "--json"], makeIo(out, err, configPath, fetchImpl));
+    expect(code).toBe(0);
+    expect(uploads).toHaveLength(1);
+    expect(uploads[0]!.filename).toBe("hello.txt");
+    expect(uploads[0]!.contentType).toBe("text/plain");
+    expect(uploads[0]!.size).toBe(11);
+    const parsed = JSON.parse(out.join("\n"));
+    expect(parsed.attachment.id).toBe("att_test123");
+  });
+
+  it("send --attach uploads the file first and passes attachment refs to sendMessage", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "anet-send-attach-test-"));
+    cliTempDirs.push(dir);
+    const filePath = join(dir, "data.bin");
+    await Bun.write(filePath, new Uint8Array([1, 2, 3]));
+
+    const configPath = writeTestConfig();
+    let sentBody: Record<string, any> | null = null;
+    const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
+      const u = typeof url === "string" ? url : url instanceof URL ? url.toString() : url.url;
+      if (u.includes("/attachments") && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({
+            attachment: {
+              id: "att_send1",
+              filename: "data.bin",
+              contentType: "application/octet-stream",
+              sizeBytes: 3,
+              sha256: "b".repeat(64),
+            },
+          }),
+          { status: 201, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (u.includes("/messages") && init?.method === "POST") {
+        sentBody = JSON.parse(init.body as string) as Record<string, any>;
+        return new Response(
+          JSON.stringify({
+            message: { id: "msg_x1", toSessionId: sentBody.toSessionId, deliveryState: "persisted" },
+            deduplicated: false,
+          }),
+          { status: 201, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response(JSON.stringify({ error: "NOT_FOUND" }), { status: 404 });
+    }) as typeof fetch;
+
+    const out: string[] = [];
+    const err: string[] = [];
+    const code = await runCli(
+      ["send", "sess:target", "here is the file", "--attach", filePath, "--json"],
+      makeIo(out, err, configPath, fetchImpl)
+    );
+    expect(code).toBe(0);
+    expect(sentBody).not.toBeNull();
+    expect(sentBody!.attachments).toHaveLength(1);
+    expect(sentBody!.attachments[0].id).toBe("att_send1");
+  });
+});

@@ -209,9 +209,13 @@ describe("AgentDaemon policy sync & IPC hardening", () => {
       allowContactFrom: "allowlist",
     });
 
-    // Subsequent periodic syncs must omit the policy entirely so remote
-    // dashboard/CLI policy edits are never clobbered.
+    // Unchanged sessions are diff-skipped entirely (hibernation-safe)...
     await daemon.syncSessionsToRelay();
+    expect(bodies).toHaveLength(1);
+
+    // ...but even a forced re-sync must omit the policy entirely so remote
+    // dashboard/CLI policy edits are never clobbered.
+    await daemon.syncSessionsToRelay(true);
     expect(bodies).toHaveLength(2);
     expect(bodies[1].sessions[0].policy).toBeUndefined();
 
@@ -438,5 +442,120 @@ describe("AgentDaemon local event bus & IPC realtime endpoints", () => {
     } finally {
       await daemon.stop();
     }
+  });
+});
+
+describe("AgentDaemon hibernation-safe keepalive & diff-based sync", () => {
+  function controllableWsFactory() {
+    const instances: Array<{
+      listeners: Record<string, Array<(evt: any) => void>>;
+      sent: string[];
+      fake: any;
+    }> = [];
+    const factory = () => {
+      const listeners: Record<string, Array<(evt: any) => void>> = {};
+      const sent: string[] = [];
+      const fake: any = {
+        readyState: 1, // OPEN
+        addEventListener(type: string, cb: (evt: any) => void) {
+          (listeners[type] ??= []).push(cb);
+        },
+        send(data: unknown) {
+          sent.push(String(data));
+          return true;
+        },
+        close() {
+          fake.readyState = 3;
+        },
+      };
+      const rec = { listeners, sent, fake };
+      instances.push(rec);
+      return fake as unknown as WebSocket;
+    };
+    return { factory, instances };
+  }
+
+  it("keepalive ticks send only bare 'ping' frames, never session.heartbeat", async () => {
+    const { factory, instances } = controllableWsFactory();
+    const daemon = new AgentDaemon({
+      config: baseDaemonConfig({ heartbeatIntervalMs: 30, pollIntervalMs: 60_000 }),
+      dbPath: ":memory:",
+      adapters: [],
+      fetchImpl: (async () => Response.json({ sessions: [] })) as unknown as typeof fetch,
+      webSocketFactory: factory,
+      logger: () => {},
+      startIpc: false,
+    });
+
+    await daemon.start();
+    // simulate ws open so `connected` is true
+    const ws = instances[0]!;
+    for (const cb of ws.listeners["open"] ?? []) cb({});
+    await new Promise((r) => setTimeout(r, 110));
+    await daemon.stop();
+
+    const heartbeatFrames = ws.sent.filter(
+      (data) => typeof data === "string" && data.includes("session.heartbeat")
+    );
+    expect(heartbeatFrames).toHaveLength(0);
+    const pings = ws.sent.filter((data) => data === "ping");
+    expect(pings.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("repeated syncs with unchanged sessions send session.sync once; changes and reconnects re-sync", async () => {
+    const bodies: any[] = [];
+    const fetchImpl = (async (_url: string, init?: RequestInit) => {
+      if (init?.body) bodies.push(JSON.parse(String(init.body)));
+      return Response.json({ sessions: [] });
+    }) as typeof fetch;
+    const { factory, instances } = controllableWsFactory();
+
+    const daemon = new AgentDaemon({
+      config: baseDaemonConfig(),
+      dbPath: ":memory:",
+      adapters: [],
+      fetchImpl,
+      webSocketFactory: factory,
+      logger: () => {},
+      startIpc: false,
+    });
+
+    // fake WS never fires "open" until we trigger it, so daemon.connected is false
+    // -> syncs go over HTTP where we can count them.
+    await daemon.start();
+    await daemon.registerManualSession({
+      id: "manual:diff1",
+      runtime: "codex",
+      name: "Diff session",
+      availability: "available",
+      capabilities: [],
+      tags: [],
+    });
+    expect(bodies).toHaveLength(1);
+
+    // Unchanged -> skipped
+    await daemon.syncSessionsToRelay();
+    await daemon.syncSessionsToRelay();
+    expect(bodies).toHaveLength(1);
+
+    // Changed availability -> new fingerprint -> syncs again
+    daemon.store.upsertSession({
+      ...daemon.store.getSession("manual:diff1")!,
+      availability: "busy",
+      updatedAt: new Date().toISOString(),
+    });
+    await daemon.syncSessionsToRelay();
+    expect(bodies).toHaveLength(2);
+
+    // Simulated reconnect -> forced re-sync even with unchanged sessions
+    const ws = instances[0]!;
+    for (const cb of ws.listeners["open"] ?? []) cb({});
+    await new Promise((r) => setTimeout(r, 20));
+    // open triggers syncSessionsToRelay(true) — either WS frame or HTTP fallback;
+    // since connected=true now, it goes via WS frame. Verify via ws.sent instead.
+    const syncFrames = ws.sent.filter((data) => data.includes('"session.sync"'));
+    expect(syncFrames.length).toBeGreaterThanOrEqual(1);
+
+    await daemon.stop();
   });
 });

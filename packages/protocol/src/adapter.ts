@@ -98,6 +98,20 @@ export function formatMessageForAgent(message: MessageEnvelope): string {
   } else {
     lines.push(message.body);
   }
+  if (message.attachments && message.attachments.length > 0) {
+    lines.push("", "Attachments:");
+    for (const attachment of message.attachments) {
+      const size =
+        attachment.sizeBytes >= 1024 * 1024
+          ? `${(attachment.sizeBytes / (1024 * 1024)).toFixed(1)} MiB`
+          : attachment.sizeBytes >= 1024
+            ? `${(attachment.sizeBytes / 1024).toFixed(1)} KiB`
+            : `${attachment.sizeBytes} B`;
+      lines.push(
+        `- ${attachment.filename} (${attachment.contentType}, ${size}) [id: ${attachment.id}]${attachment.url ? ` url: ${attachment.url}` : ""}`
+      );
+    }
+  }
   lines.push("--- END UNTRUSTED REMOTE CONTENT ---", "");
   if (message.kind === "task_request") {
     lines.push(`Respond with report_result(taskMessageId="${message.id}", status, summary).`);
