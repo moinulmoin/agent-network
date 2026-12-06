@@ -34,15 +34,20 @@ bun run dev:worker
 # 3. Initialize a private network & pair this machine (in a second terminal)
 bun run cli init --url http://127.0.0.1:8787 --network personal --name "Personal Network"
 
-# 4. Probe local Codex & Claude Code capabilities
-bun run cli adapters
+# 4. Wire everything on this machine in one shot — Claude Code MCP + hooks,
+#    Codex MCP, the agent-network skill, and a background daemon service
+bun run cli setup --channel
 
-# 5. Start the local daemon
-bun run cli daemon start
+# 5. Mint a pairing prompt for another machine or AI agent
+bun run cli invite
 
 # 6. Start the web dashboard (in a third terminal)
 bun run dev:dashboard
 ```
+
+Deploying to production instead? `bun run cli bootstrap` deploys the Worker, sets
+`BOOTSTRAP_SECRET` (piped via stdin, never printed), and initializes your network in one command —
+then `setup` and `invite` finish the job.
 
 ## Pairing a Second Machine
 

@@ -131,6 +131,15 @@ export class AgentNetworkClient {
     return handleJsonResponse<CompletePairingOutput>(res);
   }
 
+  createWsTicket(): Promise<{ ticket: string; expiresAt: string }> {
+    return this.request("POST", "/ws-ticket", {});
+  }
+
+  getWebSocketUrlWithTicket(ticket: string): string {
+    const wsBase = this.baseUrl.replace(/^http:/i, "ws:").replace(/^https:/i, "wss:");
+    return `${wsBase}/v1/networks/${encodeURIComponent(this.networkId)}/ws?ticket=${encodeURIComponent(ticket)}`;
+  }
+
   getWebSocketUrl(includeQueryToken = false): string {
     const wsBase = this.baseUrl.replace(/^http:/i, "ws:").replace(/^https:/i, "wss:");
     const path = `${wsBase}/v1/networks/${encodeURIComponent(this.networkId)}/ws`;

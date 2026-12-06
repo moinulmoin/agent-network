@@ -279,8 +279,10 @@ export class NetworkHub extends DurableObject<WorkerEnv> {
 
       CREATE INDEX IF NOT EXISTS idx_messages_to_state ON messages(to_session_id, delivery_state);
       CREATE INDEX IF NOT EXISTS idx_messages_correlation ON messages(correlation_id);
-      CREATE INDEX IF NOT EXISTS idx_messages_reply_to ON messages(reply_to_message_id);
+      CREATE INDEX IF NOT EXISTS idx_messages_reply_to ON messages(reply_to_message_id, created_at);
       CREATE INDEX IF NOT EXISTS idx_messages_expires ON messages(expires_at, delivery_state);
+      CREATE INDEX IF NOT EXISTS idx_messages_session_state_created ON messages(to_session_id, delivery_state, created_at);
+      CREATE INDEX IF NOT EXISTS idx_messages_terminal_updated ON messages(delivery_state, updated_at);
       CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_dedup
         ON messages(COALESCE(from_session_id, from_device_id, 'admin'), idempotency_key)
         WHERE idempotency_key IS NOT NULL;
@@ -712,6 +714,32 @@ export class NetworkHub extends DurableObject<WorkerEnv> {
       adminToken,
       createdAt: nowIso,
     };
+  }
+
+  private readonly wsTickets = new Map<string, { caller: AuthContext; expiresAtMs: number }>();
+
+  async createWsTicket(caller: AuthContext): Promise<{ ticket: string; expiresAt: string }> {
+    const nowMs = Date.now();
+    for (const [key, entry] of this.wsTickets) {
+      if (entry.expiresAtMs <= nowMs) this.wsTickets.delete(key);
+    }
+    const ticket = generateSecureToken("anet_wst", 24);
+    const expiresAtMs = nowMs + 30_000;
+    this.wsTickets.set(ticket, { caller, expiresAtMs });
+    return { ticket, expiresAt: new Date(expiresAtMs).toISOString() };
+  }
+
+  async consumeWsTicket(ticket: string): Promise<AuthContext | null> {
+    const entry = this.wsTickets.get(ticket);
+    this.wsTickets.delete(ticket);
+    if (!entry || entry.expiresAtMs <= Date.now()) return null;
+    if (entry.caller.role === "device" && entry.caller.deviceId) {
+      const row = this.sql
+        .exec<{ status: string }>("SELECT status FROM devices WHERE id = ?", entry.caller.deviceId)
+        .toArray()[0];
+      if (!row || row.status === "revoked") return null;
+    }
+    return entry.caller;
   }
 
   async authenticateToken(token: string): Promise<AuthContext | null> {
@@ -1361,38 +1389,34 @@ export class NetworkHub extends DurableObject<WorkerEnv> {
       );
     }
 
+    const useStatesFilter = Boolean(input.states && input.states.length > 0);
+    const excludeTerminal = !input.includeTerminal && !useStatesFilter;
+    const conditions = ["to_session_id = ?", "(? IS NULL OR created_at > ?)"];
+    const params: (string | number | null)[] = [input.sessionId, input.cursor ?? null, input.cursor ?? null];
+    // Unapproved message bodies are never exposed to non-admin callers,
+    // even if they explicitly request the awaiting_approval state.
+    if (caller.role !== "admin") {
+      conditions.push("delivery_state != 'awaiting_approval'");
+    }
+    if (useStatesFilter) {
+      conditions.push(`delivery_state IN (${input.states!.map(() => "?").join(", ")})`);
+      params.push(...input.states!);
+    } else if (excludeTerminal) {
+      conditions.push("delivery_state NOT IN ('responded', 'expired', 'rejected', 'failed')");
+    }
+    params.push(input.limit + 1);
     const rows = this.sql
       .exec<MessageRow>(
         `SELECT * FROM messages
-         WHERE to_session_id = ?
-           AND (? IS NULL OR created_at > ?)
+         WHERE ${conditions.join("\n           AND ")}
          ORDER BY created_at ASC
          LIMIT ?`,
-        input.sessionId,
-        input.cursor ?? null,
-        input.cursor ?? null,
-        input.limit + 1
+        ...params
       )
       .toArray();
 
-    const filtered = rows.filter((row) => {
-      const state = row.delivery_state as DeliveryState;
-      // Unapproved message bodies are never exposed to non-admin callers,
-      // even if they explicitly request the awaiting_approval state.
-      if (caller.role !== "admin" && state === "awaiting_approval") {
-        return false;
-      }
-      if (input.states && input.states.length > 0) {
-        return input.states.includes(state);
-      }
-      if (!input.includeTerminal && TERMINAL_DELIVERY_STATES.has(state)) {
-        return false;
-      }
-      return true;
-    });
-
-    const limited = filtered.slice(0, input.limit);
-    const hasMore = filtered.length > input.limit || rows.length > input.limit;
+    const limited = rows.slice(0, input.limit);
+    const hasMore = rows.length > input.limit;
     const last = limited[limited.length - 1];
 
     return {
@@ -1914,29 +1938,33 @@ export class NetworkHub extends DurableObject<WorkerEnv> {
     const startedAt = Date.now();
 
     const queryMatching = (): MessageEnvelope[] => {
-      const rows = this.sql
+      // awaiting_approval rows are never returned here, even to admins.
+      const conditions = ["to_session_id = ?", "delivery_state != 'awaiting_approval'"];
+      const params: (string | number | null)[] = [input.sessionId];
+      if (input.since) {
+        conditions.push("created_at > ?");
+        params.push(input.since);
+      }
+      if (input.correlationId) {
+        conditions.push("correlation_id = ?");
+        params.push(input.correlationId);
+      }
+      if (input.replyToMessageId) {
+        conditions.push("reply_to_message_id = ?");
+        params.push(input.replyToMessageId);
+      } else {
+        conditions.push("delivery_state NOT IN ('responded', 'expired', 'rejected', 'failed')");
+      }
+      params.push(input.limit);
+      return this.sql
         .exec<MessageRow>(
           `SELECT * FROM messages
-           WHERE to_session_id = ?
+           WHERE ${conditions.join("\n             AND ")}
            ORDER BY created_at ASC
-           LIMIT 200`,
-          input.sessionId
+           LIMIT ?`,
+          ...params
         )
-        .toArray();
-      const filtered = rows.filter((row) => {
-        const state = row.delivery_state as DeliveryState;
-        if (caller.role !== "admin" && state === "awaiting_approval") return false;
-        if (state === "awaiting_approval") return false;
-        const matchesReplyFilter =
-          input.replyToMessageId !== undefined && row.reply_to_message_id === input.replyToMessageId;
-        if (!matchesReplyFilter && TERMINAL_DELIVERY_STATES.has(state)) return false;
-        if (input.since && row.created_at <= input.since) return false;
-        if (input.correlationId && row.correlation_id !== input.correlationId) return false;
-        if (input.replyToMessageId && row.reply_to_message_id !== input.replyToMessageId) return false;
-        return true;
-      });
-      return filtered
-        .slice(0, input.limit)
+        .toArray()
         .map((r) => this.mapMessage(r, meta.network_id));
     };
 
@@ -2133,14 +2161,25 @@ export class NetworkHub extends DurableObject<WorkerEnv> {
 
     const url = new URL(request.url);
     const authHeader = request.headers.get("Authorization");
-    const bearer = authHeader?.startsWith("Bearer ")
-      ? authHeader.slice(7).trim()
-      : url.searchParams.get("token")?.trim() ?? "";
-
-    const auth = await this.authenticateToken(bearer);
+    let auth: AuthContext | null = null;
+    if (authHeader?.startsWith("Bearer ")) {
+      auth = await this.authenticateToken(authHeader.slice(7).trim());
+    }
+    if (!auth) {
+      const ticketParam = url.searchParams.get("ticket")?.trim();
+      if (ticketParam) {
+        auth = await this.consumeWsTicket(ticketParam);
+      }
+    }
+    if (!auth) {
+      const tokenParam = url.searchParams.get("token")?.trim();
+      if (tokenParam) {
+        auth = await this.authenticateToken(tokenParam);
+      }
+    }
     if (!auth) {
       return Response.json(
-        { error: "UNAUTHORIZED", message: "Invalid or revoked credentials" },
+        { error: "UNAUTHORIZED", message: "Missing or invalid WebSocket authentication" },
         { status: 401 }
       );
     }

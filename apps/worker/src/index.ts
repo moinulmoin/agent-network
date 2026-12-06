@@ -317,6 +317,12 @@ app.use("/v1/networks/:networkId/*", async (c, next) => {
   await next();
 });
 
+// Issue a single-use 30s WebSocket ticket (avoids tokens in query strings)
+app.post("/v1/networks/:networkId/ws-ticket", async (c) => {
+  const result = await c.get("hub").createWsTicket(c.get("auth"));
+  return c.json(result, 201);
+});
+
 // Remote Streamable HTTP MCP endpoint
 app.all("/v1/networks/:networkId/mcp", async (c) => {
   const readOnly = c.req.query("mode") === "readonly";

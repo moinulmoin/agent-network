@@ -203,12 +203,26 @@ export function App() {
       if (closedByCleanup || !client) return;
       setWsStatus(reconnectAttemptRef.current === 0 ? "connecting" : "reconnecting");
 
-      try {
-        ws = new WebSocket(client.getWebSocketUrl(true));
-      } catch {
-        scheduleReconnect();
-        return;
-      }
+      const activeClient = client;
+      activeClient
+        .createWsTicket()
+        .then(({ ticket }) => {
+          if (closedByCleanup) return;
+          try {
+            ws = new WebSocket(activeClient.getWebSocketUrlWithTicket(ticket));
+          } catch {
+            scheduleReconnect();
+            return;
+          }
+          attachSocketHandlers(activeClient);
+        })
+        .catch(() => {
+          scheduleReconnect();
+        });
+    }
+
+    function attachSocketHandlers(client: AgentNetworkClient) {
+      if (!ws) return;
 
       ws.addEventListener("open", () => {
         if (closedByCleanup) {

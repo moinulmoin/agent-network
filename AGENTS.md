@@ -28,6 +28,10 @@ Bun monorepo. Commands from the root:
 - `bun run build` — dashboard production build
 - `cd apps/worker && bunx cf deploy --dry-run` — validate the Worker deploys (bindings, assets)
 
+Human-facing onboarding commands (not needed for agent self-onboarding — `doctor` covers it):
+`agent-net bootstrap` (deploy + secret + init in one shot), `agent-net setup` (wire MCP/hooks/skill/daemon),
+`agent-net invite` (mint pairing prompt for other machines/agents).
+
 Deploying is `bun run deploy` (dashboard build + `cf deploy`). Production requires the
 `BOOTSTRAP_SECRET` secret set once via:
 

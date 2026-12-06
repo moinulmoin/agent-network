@@ -431,3 +431,305 @@ describe("CLI doctor", () => {
     expect(report.ok).toBe(false);
   });
 });
+
+describe("mergeClaudeHooksIntoSettings", () => {
+  it("preserves existing settings and hooks, is idempotent on second run", async () => {
+    const { mergeClaudeHooksIntoSettings } = await import("./hooks");
+    const command = "bun run /repo/apps/cli/src/index.ts hook claude";
+    const existing = {
+      model: "opus",
+      permissions: { allow: ["Bash(ls)"] },
+      hooks: {
+        UserPromptSubmit: [
+          { hooks: [{ type: "command", command: "echo users-own-hook" }] },
+        ],
+        PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "echo pre" }] }],
+      },
+    };
+
+    const first = mergeClaudeHooksIntoSettings(existing, command);
+    expect(first.changed).toBe(true);
+    const settings = first.settings as any;
+    // unrelated keys preserved
+    expect(settings.model).toBe("opus");
+    expect(settings.permissions.allow).toEqual(["Bash(ls)"]);
+    // user's own hook preserved, ours appended
+    expect(settings.hooks.UserPromptSubmit).toHaveLength(2);
+    expect(settings.hooks.UserPromptSubmit[0].hooks[0].command).toBe("echo users-own-hook");
+    expect(settings.hooks.UserPromptSubmit[1].hooks[0].command).toBe(command);
+    expect(settings.hooks.PreToolUse).toHaveLength(1);
+    // all three events wired
+    for (const ev of ["UserPromptSubmit", "PostToolUse", "Stop"]) {
+      expect(
+        settings.hooks[ev].some((g: any) => g.hooks.some((h: any) => h.command === command))
+      ).toBe(true);
+    }
+
+    // second run: no-op
+    const second = mergeClaudeHooksIntoSettings(settings, command);
+    expect(second.changed).toBe(false);
+    expect((second.settings as any).hooks.UserPromptSubmit).toHaveLength(2);
+  });
+
+  it("deduplicates repeated agent-network hook entries", async () => {
+    const { mergeClaudeHooksIntoSettings } = await import("./hooks");
+    const command = "bun run /x/index.ts hook claude";
+    const dupes = {
+      hooks: {
+        Stop: [
+          { hooks: [{ type: "command", command: "bun run /old/index.ts hook claude" }] },
+          { hooks: [{ type: "command", command: "bun run /old/index.ts hook claude" }] },
+        ],
+      },
+    };
+    const merged = mergeClaudeHooksIntoSettings(dupes, command);
+    const stop = (merged.settings as any).hooks.Stop;
+    expect(stop).toHaveLength(1);
+    // kept the user's existing wiring rather than adding a second one
+    expect(stop[0].hooks[0].command).toContain("hook claude");
+  });
+});
+
+describe("agent-net setup", () => {
+  function makeSetupIo(
+    out: string[],
+    err: string[],
+    configPath: string,
+    homeDir: string,
+    execLog: string[][],
+    whichResult: Record<string, string | null> = { claude: "/usr/local/bin/claude", codex: "/usr/local/bin/codex" }
+  ) {
+    return {
+      stdout: (t: string) => out.push(t),
+      stderr: (t: string) => err.push(t),
+      configPath,
+      setupEnv: {
+        homeDir,
+        platform: "darwin" as NodeJS.Platform,
+        which: (bin: string) => whichResult[bin] ?? null,
+        exec: async (cmd: string[]) => {
+          execLog.push([...cmd]);
+          return { exitCode: 0, stdout: "", stderr: "" };
+        },
+      },
+    };
+  }
+
+  it("--dry-run plans all steps and writes zero files", async () => {
+    const configPath = writeTestConfig();
+    const homeDir = mkdtempSync(join(tmpdir(), "anet-home-"));
+    cliTempDirs.push(homeDir);
+    const execLog: string[][] = [];
+    const out: string[] = [];
+    const err: string[] = [];
+    const code = await runCli(
+      ["setup", "--dry-run", "--json"],
+      makeSetupIo(out, err, configPath, homeDir, execLog)
+    );
+    expect(code).toBe(0);
+    const report = JSON.parse(out.join("\n"));
+    expect(report.dryRun).toBe(true);
+    expect(report.detected).toEqual({ claude: true, codex: true });
+    expect(report.steps.length).toBe(5);
+    expect(report.steps.every((s: any) => s.status === "planned" || s.status === "skipped")).toBe(true);
+    const names = report.steps.map((s: any) => s.name);
+    expect(names).toEqual(["claude-mcp", "claude-hooks", "codex-mcp", "skill", "daemon-service"]);
+    // no files written, no commands executed
+    expect(execLog).toHaveLength(0);
+    const { existsSync } = await import("node:fs");
+    expect(existsSync(join(homeDir, ".claude", "settings.json"))).toBe(false);
+    expect(existsSync(join(homeDir, "Library"))).toBe(false);
+  });
+
+  it("real execution writes hooks settings, symlinks skill, writes plist, invokes MCP adds; re-run is already_configured", async () => {
+    const configPath = writeTestConfig();
+    const homeDir = mkdtempSync(join(tmpdir(), "anet-home-"));
+    cliTempDirs.push(homeDir);
+    const execLog: string[][] = [];
+    const out: string[] = [];
+    const err: string[] = [];
+    const io = makeSetupIo(out, err, configPath, homeDir, execLog);
+
+    const code = await runCli(["setup", "--json"], io);
+    expect(code).toBe(0);
+    const report = JSON.parse(out.join("\n"));
+    const byName = Object.fromEntries(report.steps.map((s: any) => [s.name, s]));
+
+    // hooks written
+    const { existsSync, readFileSync, lstatSync } = await import("node:fs");
+    const settingsPath = join(homeDir, ".claude", "settings.json");
+    expect(existsSync(settingsPath)).toBe(true);
+    const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
+    expect(byName["claude-hooks"].status).toBe("applied");
+    for (const ev of ["UserPromptSubmit", "PostToolUse", "Stop"]) {
+      expect(settings.hooks[ev]).toBeDefined();
+    }
+
+    // skill symlinked
+    const skillLink = join(homeDir, ".agents", "skills", "agent-network");
+    expect(lstatSync(skillLink).isSymbolicLink()).toBe(true);
+    expect(byName["skill"].status).toBe("applied");
+
+    // plist written + launchctl invoked
+    const plistPath = join(homeDir, "Library", "LaunchAgents", "dev.agent-network.daemon.plist");
+    expect(existsSync(plistPath)).toBe(true);
+    expect(readFileSync(plistPath, "utf8")).toContain("dev.agent-network.daemon");
+    expect(execLog.some((cmd) => cmd[0] === "launchctl" && cmd[1] === "bootstrap")).toBe(true);
+
+    // MCP add commands invoked
+    expect(execLog.some((cmd) => cmd[0] === "claude" && cmd[1] === "mcp" && cmd[2] === "add")).toBe(true);
+    expect(execLog.some((cmd) => cmd[0] === "codex" && cmd[1] === "mcp" && cmd[2] === "add")).toBe(true);
+
+    // re-run: everything already_configured (hooks + skill at least)
+    const out2: string[] = [];
+    const execLog2: string[][] = [];
+    const io2 = makeSetupIo(out2, err, configPath, homeDir, execLog2);
+    const code2 = await runCli(["setup", "--json"], io2);
+    expect(code2).toBe(0);
+    const report2 = JSON.parse(out2.join("\n"));
+    const byName2 = Object.fromEntries(report2.steps.map((s: any) => [s.name, s]));
+    expect(byName2["claude-hooks"].status).toBe("already_configured");
+    expect(byName2["skill"].status).toBe("already_configured");
+  });
+});
+
+describe("agent-net invite", () => {
+  it("--json returns pairing artifacts referencing /llms.txt and setup", async () => {
+    const configPath = writeTestConfig();
+    const fetchImpl = (async (url: string, init?: RequestInit) => {
+      const u = String(url);
+      if (u.includes("/pairing/codes") && init?.method === "POST") {
+        return Response.json(
+          { code: "ANET-TEST-CODE", expiresAt: new Date(Date.now() + 600_000).toISOString() },
+          { status: 201 }
+        );
+      }
+      return Response.json({}, { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const out: string[] = [];
+    const err: string[] = [];
+    const code = await runCli(["invite", "--json"], makeIo(out, err, configPath, fetchImpl));
+    expect(code).toBe(0);
+    const report = JSON.parse(out.join("\n"));
+    expect(report.code).toBe("ANET-TEST-CODE");
+    expect(report.expiresAt).toBeTruthy();
+    expect(report.relayUrl).toBe("http://relay.test");
+    expect(report.networkId).toBe("net-cli");
+    expect(report.pairCommand).toContain("agent-net pair");
+    expect(report.pairCommand).toContain("agent-net setup");
+    expect(report.agentPrompt).toContain("/llms.txt");
+    expect(report.agentPrompt).toContain("ANET-TEST-CODE");
+  });
+});
+
+describe("agent-net init bootstrap-secret handling", () => {
+  function initFetchImpl() {
+    return (async (url: string, init?: RequestInit) => {
+      const u = String(url);
+      if (u.endsWith("/v1/networks")) {
+        return Response.json(
+          { networkId: "net-cli", adminToken: "anet_adm_init_test" },
+          { status: 201 }
+        );
+      }
+      if (u.includes("/pairing/codes")) {
+        return Response.json({ code: "ANET-X", expiresAt: new Date().toISOString() }, { status: 201 });
+      }
+      if (u.includes("/pairing/complete")) {
+        return Response.json(
+          {
+            device: { id: "dev_init", name: "InitBox" },
+            deviceToken: "anet_dev_init_test",
+          },
+          { status: 201 }
+        );
+      }
+      return Response.json({}, { status: 404 });
+    }) as unknown as typeof fetch;
+  }
+
+  it("reads AGENT_NETWORK_BOOTSTRAP_SECRET from env and prints next steps", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "anet-cli-test-"));
+    cliTempDirs.push(dir);
+    const configPath = join(dir, "config.json");
+    const seenHeaders: string[] = [];
+    const fetchImpl = (async (url: string, init?: RequestInit) => {
+      const h = init?.headers as Record<string, string> | undefined;
+      if (h?.["X-Bootstrap-Secret"]) seenHeaders.push(h["X-Bootstrap-Secret"]);
+      return initFetchImpl()(url, init);
+    }) as unknown as typeof fetch;
+
+    const prevEnv = process.env.AGENT_NETWORK_BOOTSTRAP_SECRET;
+    process.env.AGENT_NETWORK_BOOTSTRAP_SECRET = "env-secret-value";
+    try {
+      const out: string[] = [];
+      const err: string[] = [];
+      const code = await runCli(
+        ["init", "--url", "http://relay.test", "--network", "net-cli"],
+        makeIo(out, err, configPath, fetchImpl)
+      );
+      expect(code).toBe(0);
+      // secret forwarded to createNetwork
+      expect(seenHeaders).toContain("env-secret-value");
+      expect(out.join("\n")).toContain("agent-net setup");
+      expect(out.join("\n")).toContain("agent-net invite");
+    } finally {
+      if (prevEnv === undefined) delete process.env.AGENT_NETWORK_BOOTSTRAP_SECRET;
+      else process.env.AGENT_NETWORK_BOOTSTRAP_SECRET = prevEnv;
+    }
+  });
+
+  it("prints rotate-secret tip on 401 without leaking the secret value", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "anet-cli-test-"));
+    cliTempDirs.push(dir);
+    const configPath = join(dir, "config.json");
+    const fetchImpl = (async () =>
+      Response.json({ error: "UNAUTHORIZED", message: "bad bootstrap secret" }, { status: 401 })
+    ) as unknown as typeof fetch;
+
+    const out: string[] = [];
+    const err: string[] = [];
+    const code = await runCli(
+      ["init", "--url", "http://relay.test", "--network", "net-cli", "--bootstrap-secret", "supersecret-value-123"],
+      makeIo(out, err, configPath, fetchImpl)
+    );
+    expect(code).toBe(1);
+    const errText = err.join("\n");
+    expect(errText).toContain("BOOTSTRAP_SECRET");
+    expect(errText).toContain("agent-net bootstrap");
+    expect(errText).not.toContain("supersecret-value-123");
+  });
+});
+
+describe("agent-net bootstrap --dry-run", () => {
+  it("plans steps without executing commands or printing secrets", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "anet-cli-test-"));
+    cliTempDirs.push(dir);
+    const configPath = join(dir, "config.json");
+    const execLog: string[][] = [];
+    const out: string[] = [];
+    const err: string[] = [];
+    const code = await runCli(["bootstrap", "--dry-run", "--json"], {
+      stdout: (t) => out.push(t),
+      stderr: (t) => err.push(t),
+      configPath,
+      setupEnv: {
+        exec: async (cmd: string[]) => {
+          execLog.push([...cmd]);
+          return { exitCode: 0, stdout: "", stderr: "" };
+        },
+      },
+    });
+    expect(code).toBe(0);
+    const report = JSON.parse(out.join("\n"));
+    expect(report.dryRun).toBe(true);
+    expect(report.steps.join("\n")).toContain("BOOTSTRAP_SECRET");
+    expect(report.steps.join("\n")).toContain("deploy");
+    expect(report.steps.join("\n")).toContain("init");
+    // nothing executed
+    expect(execLog).toHaveLength(0);
+    // no hex secret material in output (32-byte hex = 64 chars)
+    expect(out.join("\n")).not.toMatch(/\b[0-9a-f]{64}\b/);
+  });
+});

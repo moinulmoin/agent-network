@@ -1616,3 +1616,144 @@ describe("Public agent discovery", () => {
     expect(res.headers.get("Access-Control-Allow-Origin")).toBe("*");
   });
 });
+
+describe("WebSocket tickets & SQL-level inbox filtering", () => {
+  async function setupNetworkWithDevice() {
+    const netId = `tkt-${crypto.randomUUID().slice(0, 8)}`;
+    const { data: net } = await jsonPost("/v1/networks", {
+      networkId: netId,
+      displayName: "Ticket Test",
+    });
+    const adminToken = net.adminToken as string;
+    const { data: pc } = await jsonPost(
+      `/v1/networks/${netId}/pairing/codes`,
+      { deviceNameHint: "TktBox" },
+      adminToken
+    );
+    const { data: paired } = await jsonPost(`/v1/networks/${netId}/pairing/complete`, {
+      code: pc.code,
+      deviceName: "TktBox",
+      platform: "linux",
+    });
+    return {
+      netId,
+      adminToken,
+      deviceToken: paired.deviceToken as string,
+      deviceId: (paired.device?.id ?? paired.deviceId) as string,
+    };
+  }
+
+  function wsUpgrade(url: string) {
+    return exports.default.fetch(url, { headers: { Upgrade: "websocket" } });
+  }
+
+  it("issues single-use WS tickets that authenticate once and reject replay", async () => {
+    const { netId, deviceToken } = await setupNetworkWithDevice();
+
+    const ticketRes = await jsonPost(`/v1/networks/${netId}/ws-ticket`, {}, deviceToken);
+    expect(ticketRes.status).toBe(201);
+    expect(ticketRes.data.ticket).toMatch(/^anet_wst_/);
+    expect(ticketRes.data.expiresAt).toBeTruthy();
+
+    const ticket = ticketRes.data.ticket as string;
+    const first = await wsUpgrade(`http://example.com/v1/networks/${netId}/ws?ticket=${ticket}`);
+    expect(first.status).toBe(101);
+    first.webSocket?.accept();
+    first.webSocket?.close();
+
+    // Replay of the same single-use ticket must fail
+    const replay = await wsUpgrade(`http://example.com/v1/networks/${netId}/ws?ticket=${ticket}`);
+    expect(replay.status).toBe(401);
+
+    // A garbage ticket must fail too
+    const bogus = await wsUpgrade(
+      `http://example.com/v1/networks/${netId}/ws?ticket=anet_wst_deadbeef`
+    );
+    expect(bogus.status).toBe(401);
+  });
+
+  it("revoking a device invalidates its unused WS tickets", async () => {
+    const { netId, adminToken, deviceToken, deviceId } = await setupNetworkWithDevice();
+
+    const ticketRes = await jsonPost(`/v1/networks/${netId}/ws-ticket`, {}, deviceToken);
+    expect(ticketRes.status).toBe(201);
+    const ticket = ticketRes.data.ticket as string;
+
+    const revoke = await jsonPost(
+      `/v1/networks/${netId}/devices/${deviceId}/revoke`,
+      {},
+      adminToken
+    );
+    expect([200, 201, 204]).toContain(revoke.status);
+
+    const upgrade = await wsUpgrade(`http://example.com/v1/networks/${netId}/ws?ticket=${ticket}`);
+    expect(upgrade.status).toBe(401);
+  });
+
+  it("checkInbox finds non-terminal messages beyond pages of historical terminal messages", async () => {
+    const { netId, adminToken, deviceToken } = await setupNetworkWithDevice();
+
+    await jsonPost(
+      `/v1/networks/${netId}/sessions/sync`,
+      {
+        sessions: [
+          {
+            id: "codex:tkt:busy",
+            runtime: "codex",
+            name: "Busy Session",
+            availability: "available",
+            capabilities: [],
+          },
+          {
+            id: "codex:tkt:sender",
+            runtime: "codex",
+            name: "Sender Session",
+            availability: "available",
+            capabilities: [],
+          },
+        ],
+      },
+      deviceToken
+    );
+
+    // Fill history with 12 terminal (responded) messages
+    for (let i = 0; i < 12; i++) {
+      const sent = await jsonPost(
+        `/v1/networks/${netId}/messages`,
+        { toSessionId: "codex:tkt:busy", fromSessionId: "codex:tkt:sender", body: `old ${i}` },
+        adminToken
+      );
+      const msgId = sent.data.message.id as string;
+      const reply = await jsonPost(
+        `/v1/networks/${netId}/messages/${msgId}/reply`,
+        { body: `done ${i}`, fromSessionId: "codex:tkt:busy" },
+        deviceToken
+      );
+      expect(reply.status).toBe(201);
+    }
+
+    // One fresh non-terminal message
+    const fresh = await jsonPost(
+      `/v1/networks/${netId}/messages`,
+      { toSessionId: "codex:tkt:busy", body: "fresh unread" },
+      adminToken
+    );
+    expect(fresh.status).toBe(201);
+
+    // Page 1 with a small limit must still surface the fresh message
+    const inbox = await jsonGet(
+      `/v1/networks/${netId}/agents/codex:tkt:busy/inbox?limit=5`,
+      deviceToken
+    );
+    expect(inbox.status).toBe(200);
+    const bodies = (inbox.data.messages as Array<{ body: string; deliveryState: string }>).map(
+      (m) => m.body
+    );
+    expect(bodies).toContain("fresh unread");
+    expect(bodies).not.toContain("old 0");
+    const states = (inbox.data.messages as Array<{ deliveryState: string }>).map(
+      (m) => m.deliveryState
+    );
+    expect(states).not.toContain("responded");
+  });
+});
